@@ -416,9 +416,12 @@ bool HasParam(const LibpqParams& params, std::string_view keyword) {
   return false;
 }
 
-// Connect with params, with the token and a user that may be one scrubbed from
-// the error.
-Status OpenConnection(const LibpqParams& params, PGconn** conn) {
+// Connect with params, scrubbing the token and a user that may be one from the
+// error. *auth_failure says whether libpq's own message, before scrubbing,
+// looks like a rejected token: scrubbing a token that happens to be a word of
+// the message would hide that.
+Status OpenConnection(const LibpqParams& params, PGconn** conn, bool* auth_failure) {
+  *auth_failure = false;
   std::vector<const char*> keywords;
   std::vector<const char*> values;
   for (const auto& [keyword, value] : params) {
@@ -429,6 +432,7 @@ Status OpenConnection(const LibpqParams& params, PGconn** conn) {
   values.push_back(nullptr);
   *conn = PQconnectdbParams(keywords.data(), values.data(), /*expand_dbname=*/0);
   if (PQstatus(*conn) == CONNECTION_OK) return Status::Ok();
+  *auth_failure = IsAuthFailure(PQerrorMessage(*conn));
   std::string user, password;
   for (const auto& [keyword, value] : params) {
     if (keyword == "user") user = value;
@@ -1035,13 +1039,14 @@ AdbcStatusCode MotherduckDatabase::Connect(PGconn** conn, struct AdbcError* erro
     RAISE_RESULT(error, connect_params,
                  WithBrowserLogin(*token_cache_, params, logins, &credentials));
   }
-  Status status = OpenConnection(connect_params, conn);
-  if (!status.ok() && browser_login && !credentials.fresh &&
-      IsAuthFailure(status.message()) && token_cache_->Reject(credentials.token)) {
+  bool auth_failure = false;
+  Status status = OpenConnection(connect_params, conn, &auth_failure);
+  if (!status.ok() && browser_login && !credentials.fresh && auth_failure &&
+      token_cache_->Reject(credentials.token)) {
     // The saved token expired or was revoked: log in again, once.
     RAISE_RESULT(error, connect_params,
                  WithBrowserLogin(*token_cache_, params, logins, &credentials));
-    status = OpenConnection(connect_params, conn);
+    status = OpenConnection(connect_params, conn, &auth_failure);
   }
   RAISE_STATUS(error, status);
 

@@ -703,8 +703,9 @@ TEST_F(PostgresDatabaseTest, RejectedTokensAreAuthFailures) {
   const char* uri = std::getenv("ADBC_POSTGRESQL_TEST_URI");
   ASSERT_NE(uri, nullptr) << "Must provide env var ADBC_POSTGRESQL_TEST_URI";
   const std::string tokens[] = {
-      // Not a JWT.
-      "invalid",
+      // Not a JWT. Not a word of the error either, which the driver scrubs the
+      // token from.
+      "not-a-jwt",
       // A JWT with a session claim, so the endpoint validates it, but a forged
       // signature.
       "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9."
@@ -712,12 +713,14 @@ TEST_F(PostgresDatabaseTest, RejectedTokensAreAuthFailures) {
       "DAwMDAwMCJ9.bm90LWEtc2lnbmF0dXJl",
   };
   for (const std::string& token : tokens) {
-    // A password in the URI takes precedence over MOTHERDUCK_TOKEN.
-    std::string bad_uri = uri;
-    bad_uri += (std::strchr(uri, '?') ? "&password=" : "?password=") + token;
+    // The password option takes precedence over a password in the URI and
+    // MOTHERDUCK_TOKEN. (A URI's query can't hold a token.)
     adbc_validation::Handle<struct AdbcDatabase> database;
     ASSERT_THAT(AdbcDatabaseNew(&database.value, &error), IsOkStatus(&error));
-    ASSERT_THAT(AdbcDatabaseSetOption(&database.value, "uri", bad_uri.c_str(), &error),
+    ASSERT_THAT(AdbcDatabaseSetOption(&database.value, "uri", uri, &error),
+                IsOkStatus(&error));
+    ASSERT_THAT(AdbcDatabaseSetOption(&database.value, ADBC_OPTION_PASSWORD,
+                                      token.c_str(), &error),
                 IsOkStatus(&error));
     ASSERT_THAT(AdbcDatabaseInit(&database.value, &error),
                 IsStatus(ADBC_STATUS_IO, &error));
