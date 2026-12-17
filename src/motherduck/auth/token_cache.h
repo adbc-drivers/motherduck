@@ -146,6 +146,16 @@ std::optional<LoginAnnouncement> ReadLoginAnnouncement(const std::filesystem::pa
 
 void RemoveLoginAnnouncement(const std::filesystem::path& path);
 
+/// \brief Whether someone other than the user can write to a directory with this
+///   POSIX mode, owner and group, so the driver mustn't keep a token in it.
+///
+/// \param user The effective user; root may use another user's directory.
+/// \param private_group The user's own group, which has no other members, if
+///   there is one: on Debian and Ubuntu, with umask 002, directories are
+///   group-writable for it.
+bool OthersCanWrite(uint32_t mode, uint32_t owner, uint32_t group, uint32_t user,
+                    std::optional<uint32_t> private_group);
+
 /// \brief $MOTHERDUCK_HOME/credentials.json, or ~/.motherduck/credentials.json.
 Status CredentialsPath(std::filesystem::path* path);
 

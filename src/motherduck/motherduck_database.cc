@@ -407,8 +407,6 @@ AdbcStatusCode ParseUri(std::string_view uri, std::string* libpq_uri,
   return ADBC_STATUS_OK;
 }
 
-// Backslash-escapes whitespace and backslashes for libpq options. MotherDuck
-// removes the escapes, so "a b" arrives as is.
 bool HasParam(const LibpqParams& params, std::string_view keyword) {
   for (const auto& [name, value] : params) {
     if (name == keyword && !value.empty()) return true;
@@ -460,6 +458,8 @@ Result<LibpqParams> WithBrowserLogin(auth::TokenCache& token_cache,
   return AddCredentials(params, *credentials, need_host);
 }
 
+// Backslash-escapes whitespace and backslashes for libpq options. MotherDuck
+// removes the escapes, so "a b" arrives as is.
 std::string EscapeOptionValue(std::string_view value) {
   std::string escaped;
   for (char c : value) {
@@ -482,6 +482,16 @@ bool IsAuthFailure(std::string_view message) {
     if (message.find(known) != std::string_view::npos) return true;
   }
   return false;
+}
+
+std::string LoginExtraRoots(const MotherduckSettings& settings) {
+  std::string roots = settings.tls_root_cert_path;
+  if (roots.empty()) roots = GetEnv("PGSSLROOTCERT");
+  // libpq's own default, which ConnectParams also uses when it's readable.
+  if (roots.empty() && IsReadableFile(DefaultRootCertPath(GetEnv))) {
+    roots = DefaultRootCertPath(GetEnv);
+  }
+  return roots == "system" ? "" : roots;
 }
 
 LibpqParams AddCredentials(LibpqParams params, const auth::Credentials& credentials,
@@ -572,6 +582,7 @@ std::string_view MotherduckDatabase::DriverVersion() {
 AdbcStatusCode MotherduckDatabase::Init(struct AdbcError* error) {
   const MotherduckSettings settings = Settings();
   // A failed Init may be retried with other options.
+  initialized_ = false;
   token_cache_.reset();
   if (settings.auth_type == kAuthTypeBrowser) {
     auth::LoginOptions options;
@@ -583,13 +594,8 @@ AdbcStatusCode MotherduckDatabase::Init(struct AdbcError* error) {
     options.timeout = std::chrono::seconds(settings.login_timeout.empty()
                                                ? kDefaultLoginTimeout
                                                : std::stoll(settings.login_timeout));
-    // The roots the connection is pinned to, if any, are trusted on top of the
-    // system's, as for a proxy that intercepts TLS.
-    std::string extra_roots = settings.tls_root_cert_path;
-    if (extra_roots.empty()) extra_roots = GetEnv("PGSSLROOTCERT");
-    if (extra_roots == "system") extra_roots.clear();
     token_cache_ = std::make_unique<auth::TokenCache>(
-        auth::DefaultLoginEnvironment(extra_roots), std::move(options));
+        auth::DefaultLoginEnvironment(LoginExtraRoots(settings)), std::move(options));
   }
 
   // Fail fast on a bad URI or token; with browser login, this logs in. This
@@ -600,8 +606,9 @@ AdbcStatusCode MotherduckDatabase::Init(struct AdbcError* error) {
   RAISE_ADBC(Connect(&conn, error));
   RAISE_ADBC(Disconnect(&conn, error));
 
-  Status status = SharedMotherduckTypeResolver(&type_resolver_);
-  return status.ToAdbc(error);
+  RAISE_STATUS(error, SharedMotherduckTypeResolver(&type_resolver_));
+  initialized_ = true;
+  return ADBC_STATUS_OK;
 }
 
 MotherduckSettings MotherduckDatabase::Settings() const {
@@ -647,7 +654,12 @@ AdbcStatusCode MotherduckDatabase::GetOption(const char* option, char* value,
     output = settings.tls_verify.value_or(true) ? ADBC_OPTION_VALUE_ENABLED
                                                 : ADBC_OPTION_VALUE_DISABLED;
   } else if (std::strcmp(option, ADBC_MOTHERDUCK_OPTION_AUTH_TYPE) == 0) {
-    output = settings.auth_type.empty() ? kAuthTypeToken : settings.auth_type;
+    // After Init, the mode connections use, which later changes don't affect.
+    if (initialized_) {
+      output = token_cache_ ? kAuthTypeBrowser : kAuthTypeToken;
+    } else {
+      output = settings.auth_type.empty() ? kAuthTypeToken : settings.auth_type;
+    }
   } else if (std::strcmp(option, ADBC_MOTHERDUCK_OPTION_OAUTH_CLIENT_ID) == 0) {
     output = settings.oauth_client_id.empty() ? auth::kDefaultClientId
                                               : settings.oauth_client_id;

@@ -19,6 +19,7 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <random>
 #include <string>
 #include <utility>
 #include <vector>
@@ -1730,6 +1731,38 @@ TEST(MotherDuckAuthTest, TokenModeAfterFailedBrowserInit) {
               IsOkStatus(&error));
   EXPECT_THAT(database.Init(&error), IsStatus(ADBC_STATUS_IO, &error));
   if (error.release) error.release(&error);
+}
+
+TEST(MotherDuckAuthTest, LoginExtraRoots) {
+  const std::filesystem::path home =
+      std::filesystem::temp_directory_path() /
+      ("motherduck_login_roots_" + std::to_string(std::random_device{}()));
+  std::filesystem::create_directories(home);
+  ScopedEnv home_env("HOME", home.string().c_str());
+  ScopedEnv appdata("APPDATA", home.string().c_str());
+  ScopedEnv rootcert("PGSSLROOTCERT", "");
+  adbcpq::MotherduckSettings settings;
+  EXPECT_EQ(adbcpq::LoginExtraRoots(settings), "");
+  // libpq's default root.crt, when it's there.
+  const std::string default_root = adbcpq::DefaultRootCertPath([](const char* name) {
+    const char* value = std::getenv(name);
+    return std::string(value ? value : "");
+  });
+  std::filesystem::create_directories(std::filesystem::path(default_root).parent_path());
+  std::ofstream(default_root) << "roots";
+  EXPECT_EQ(adbcpq::LoginExtraRoots(settings), default_root);
+  {
+    ScopedEnv env_root("PGSSLROOTCERT", "/env/roots.pem");
+    EXPECT_EQ(adbcpq::LoginExtraRoots(settings), "/env/roots.pem");
+  }
+  {
+    ScopedEnv system("PGSSLROOTCERT", "system");
+    EXPECT_EQ(adbcpq::LoginExtraRoots(settings), "");
+  }
+  settings.tls_root_cert_path = "/pinned/roots.pem";
+  EXPECT_EQ(adbcpq::LoginExtraRoots(settings), "/pinned/roots.pem");
+  std::error_code ec;
+  std::filesystem::remove_all(home, ec);
 }
 
 TEST(MotherDuckAuthTest, IsAuthFailure) {

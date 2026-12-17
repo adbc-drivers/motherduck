@@ -75,6 +75,28 @@ std::string Reason(const JsonObject& body, long status) {
   return fmt::format("HTTP {}", status);
 }
 
+// Whether the response comes from something other than the MotherDuck API, such
+// as a mistyped motherduck_host: a page that isn't JSON, or the API's answer to
+// a route it doesn't have.
+bool NotTheApi(const HttpResponse& response, const JsonObject& body) {
+  // A rejected token stays a rejection, and a server error (often an HTML page
+  // from a proxy) stays worth retrying, whatever the body.
+  if (response.status == 401 || response.status == 403 || response.status >= 500) {
+    return false;
+  }
+  if (!body.valid()) return true;
+  return response.status == 404 &&
+         body.GetString("errMessage").value_or("").rfind("Route not found", 0) == 0;
+}
+
+Status NotTheApiError(const LoginOptions& options, const HttpResponse& response,
+                      const JsonObject& body) {
+  return Status(ADBC_STATUS_IO, "[motherduck] " + options.api_origin +
+                                    " doesn't look like the MotherDuck API (" +
+                                    Reason(body, response.status) +
+                                    "); check motherduck_host or MOTHERDUCK_HOST");
+}
+
 seconds Clamp(std::optional<int64_t> value, seconds fallback, seconds max) {
   if (!value || *value <= 0) return fallback;
   return seconds(std::min<int64_t>(*value, max.count()));
@@ -138,6 +160,8 @@ Status ExchangeIdToken(const LoginEnvironment& env, const LoginOptions& options,
         env.http->Get(options.api_origin + "/mom/lookup-user", id_token, &response);
     if (status.ok()) {
       const JsonObject body = JsonObject::Parse(response.body);
+      // Retrying wouldn't change the host, and it isn't a failed login.
+      if (NotTheApi(response, body)) return NotTheApiError(options, response, body);
       if (response.status == 200) {
         // Native clients, like the default one, get an access token without
         // expiry in `token` and a short-lived token in `shortLivedToken`; other
@@ -316,6 +340,7 @@ Status LookupPgEndpoint(const LoginEnvironment& env, const LoginOptions& options
   UNWRAP_STATUS(env.http->Get(options.api_origin + "/mom/lookup-user-with-token", token,
                               &response));
   const JsonObject body = JsonObject::Parse(response.body);
+  if (NotTheApi(response, body)) return NotTheApiError(options, response, body);
   // Only an authentication failure rejects the token. A 404 (a deleted user, or
   // a wrong motherduck_host) isn't fixed by logging in again, which would also
   // delete the saved token.

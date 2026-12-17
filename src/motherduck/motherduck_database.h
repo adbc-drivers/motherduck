@@ -112,6 +112,12 @@ using LibpqParams = std::vector<std::pair<std::string, std::string>>;
 /// the messages of MotherDuck's Postgres endpoint.
 bool IsAuthFailure(std::string_view message);
 
+/// \brief The CA bundle browser login trusts besides the system's: the
+///   connection's pinned roots (motherduck.tls_root_cert_path, PGSSLROOTCERT,
+///   or libpq's default root.crt), as for a proxy that intercepts TLS. Empty
+///   for none.
+std::string LoginExtraRoots(const MotherduckSettings& settings);
+
 /// \brief The parameters with browser login's token as the password and, if
 ///   need_host, the organization's endpoint as the host.
 LibpqParams AddCredentials(LibpqParams params, const auth::Credentials& credentials,
@@ -168,6 +174,8 @@ class MotherduckDatabase : public PostgresDatabase {
   // Set by Init with browser login. Connect logs in exactly when it's set, so
   // changing motherduck.auth_type after Init has no effect.
   std::unique_ptr<auth::TokenCache> token_cache_;
+  // Whether Init succeeded, which fixes the auth mode.
+  bool initialized_ = false;
 
   AdbcStatusCode ConnectParams(std::vector<std::pair<std::string, std::string>>* params,
                                bool browser_login, struct AdbcError* error) const;

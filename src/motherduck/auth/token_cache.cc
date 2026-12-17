@@ -30,6 +30,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <utility>
 #include <vector>
@@ -41,6 +42,7 @@
 #include <sddl.h>
 #else
 #include <fcntl.h>
+#include <grp.h>
 #include <pwd.h>
 #include <sys/file.h>
 #include <sys/stat.h>
@@ -291,6 +293,33 @@ Status EnsureDirectory(const fs::path& directory) {
   return Status::Ok();
 }
 
+#ifndef _WIN32
+// The user's private group: their primary group, named after them, with no
+// other members.
+std::optional<uint32_t> PrivateGroup(uid_t uid) {
+  struct passwd user = {};
+  struct passwd* user_result = nullptr;
+  std::vector<char> user_buffer(16 * 1024);
+  if (getpwuid_r(uid, &user, user_buffer.data(), user_buffer.size(), &user_result) != 0 ||
+      user_result == nullptr || user.pw_name == nullptr) {
+    return std::nullopt;
+  }
+  struct group group = {};
+  struct group* group_result = nullptr;
+  std::vector<char> group_buffer(64 * 1024);
+  if (getgrgid_r(user.pw_gid, &group, group_buffer.data(), group_buffer.size(),
+                 &group_result) != 0 ||
+      group_result == nullptr || group.gr_name == nullptr ||
+      std::string_view(group.gr_name) != user.pw_name) {
+    return std::nullopt;
+  }
+  for (char** member = group.gr_mem; member != nullptr && *member != nullptr; member++) {
+    if (std::string_view(*member) != user.pw_name) return std::nullopt;
+  }
+  return static_cast<uint32_t>(user.pw_gid);
+}
+#endif
+
 // Someone else who can write to the directory could put their own token in it,
 // so refuse it, as ssh refuses such a ~/.ssh. (Windows: the access list the
 // file gets.)
@@ -298,8 +327,8 @@ Status CheckDirectory(const fs::path& directory) {
 #ifndef _WIN32
   struct stat info;
   if (stat(directory.c_str(), &info) != 0) return Status::Ok();
-  const bool owned = info.st_uid == geteuid() || geteuid() == 0;
-  if (!owned || (info.st_mode & (S_IWGRP | S_IWOTH)) != 0) {
+  if (OthersCanWrite(info.st_mode, info.st_uid, info.st_gid, geteuid(),
+                     PrivateGroup(geteuid()))) {
     return Status(ADBC_STATUS_INVALID_STATE,
                   "[motherduck] Other users can write to " + PathString(directory) +
                       ", so they could replace the MotherDuck token in it. Make it "
@@ -393,6 +422,15 @@ Status CredentialsLock::Acquire(const fs::path& path,
 // Closing the descriptor releases the lock.
 CredentialsLock::~CredentialsLock() { close(static_cast<int>(handle_)); }
 #endif
+
+bool OthersCanWrite(uint32_t mode, uint32_t owner, uint32_t group, uint32_t user,
+                    std::optional<uint32_t> private_group) {
+  constexpr uint32_t kGroupWrite = 0020;
+  constexpr uint32_t kOtherWrite = 0002;
+  if (owner != user && user != 0) return true;
+  if ((mode & kOtherWrite) != 0) return true;
+  return (mode & kGroupWrite) != 0 && private_group != group;
+}
 
 Status CredentialsPath(fs::path* path) {
   if (auto home = MotherDuckHome()) {

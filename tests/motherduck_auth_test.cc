@@ -490,6 +490,47 @@ TEST_F(LoginTest, LookupPgEndpointNotFound) {
       adbcpq::auth::LookupPgEndpoint(env_, options_, "md-token", &endpoint);
   EXPECT_EQ(Code(status), ADBC_STATUS_IO);
   EXPECT_THAT(status.message(), HasSubstr("Route not found"));
+  EXPECT_THAT(status.message(), HasSubstr("check motherduck_host"));
+}
+
+TEST_F(LoginTest, LookupUserOnAnotherHost) {
+  // What a mistyped motherduck_host answers: the API's 404 for a route it
+  // doesn't have, or a web page. Not a failed login, and not worth retrying.
+  for (const auto& [status_code, body] : std::vector<std::pair<long, std::string>>{
+           {404, R"({"errMessage":"Route not found: GET /mom/lookup-user",)"
+                 R"("mdFriendlyStatusCode":"NOT_FOUND"})"},
+           {200, "<!doctype html><html></html>"},
+           {404, "Not Found"}}) {
+    SCOPED_TRACE(body);
+    SetUp();
+    http_->Respond(kDeviceCodeUrl, 200, kDeviceCode);
+    http_->Respond(kTokenUrl, 200, kIdToken);
+    http_->Respond(kLookupUserUrl, status_code, body);
+    LoginResult result;
+    const Status status = adbcpq::auth::DeviceLogin(env_, options_, &result);
+    EXPECT_EQ(Code(status), ADBC_STATUS_IO);
+    EXPECT_THAT(status.message(), HasSubstr("doesn't look like the MotherDuck API"));
+    EXPECT_THAT(status.message(), HasSubstr("check motherduck_host"));
+    EXPECT_EQ(http_->Count(kLookupUserUrl), 1);
+  }
+}
+
+TEST_F(LoginTest, LookupUserRetriesServerErrorPages) {
+  // A proxy's HTML error page is a server error, not another host.
+  http_->Respond(kDeviceCodeUrl, 200, kDeviceCode);
+  http_->Respond(kTokenUrl, 200, kIdToken);
+  http_->Respond(kLookupUserUrl, 502, "<html>Bad Gateway</html>");
+  http_->Respond(kLookupUserUrl, 200, kLookupUser);
+  LoginResult result;
+  ASSERT_TRUE(adbcpq::auth::DeviceLogin(env_, options_, &result).ok());
+  EXPECT_EQ(result.token, "md-token");
+}
+
+TEST_F(LoginTest, RejectionWithoutJsonIsStillARejection) {
+  http_->Respond(kLookupUserWithTokenUrl, 401, "Jwt is expired");
+  std::string endpoint;
+  EXPECT_EQ(Code(adbcpq::auth::LookupPgEndpoint(env_, options_, "md-token", &endpoint)),
+            ADBC_STATUS_UNAUTHENTICATED);
 }
 
 TEST_F(LoginTest, LookupPgEndpointFails) {
@@ -532,6 +573,25 @@ TEST_F(CredentialsFileTest, PathInHomeDirectory) {
   EXPECT_EQ(path, dir_.path() / ".motherduck" / "credentials.json");
 }
 #endif
+
+TEST(MotherDuckCredentialsDirectoryTest, OthersCanWrite) {
+  using adbcpq::auth::OthersCanWrite;
+  constexpr uint32_t kUser = 1000;
+  constexpr uint32_t kPrivate = 1000;
+  constexpr uint32_t kShared = 20;
+  EXPECT_FALSE(OthersCanWrite(0700, kUser, kShared, kUser, std::nullopt));
+  EXPECT_FALSE(OthersCanWrite(0755, kUser, kShared, kUser, std::nullopt));
+  // Group-writable: fine for the user's private group (umask 002), not for a
+  // group others are in.
+  EXPECT_FALSE(OthersCanWrite(0775, kUser, kPrivate, kUser, kPrivate));
+  EXPECT_TRUE(OthersCanWrite(0775, kUser, kShared, kUser, kPrivate));
+  EXPECT_TRUE(OthersCanWrite(0775, kUser, kShared, kUser, std::nullopt));
+  // Writable by anyone, or someone else's.
+  EXPECT_TRUE(OthersCanWrite(0777, kUser, kPrivate, kUser, kPrivate));
+  EXPECT_TRUE(OthersCanWrite(0700, 1001, kShared, kUser, kPrivate));
+  // Root may use a user's directory.
+  EXPECT_FALSE(OthersCanWrite(0700, kUser, kShared, 0, std::nullopt));
+}
 
 TEST(MotherDuckHttpTest, ExtraRootsPem) {
   TempDir dir;

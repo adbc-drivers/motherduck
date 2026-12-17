@@ -697,6 +697,24 @@ TEST_F(PostgresDatabaseTest, InitRejectsBadCredentials) {
               IsStatus(ADBC_STATUS_IO, &error));
 }
 
+TEST_F(PostgresDatabaseTest, AuthTypeAfterInitReportsInitsMode) {
+  // Init in token mode fixes the mode; a later change has no effect, so it isn't
+  // reported either.
+  const char* uri = std::getenv("ADBC_POSTGRESQL_TEST_URI");
+  ASSERT_NE(uri, nullptr) << "Must provide env var ADBC_POSTGRESQL_TEST_URI";
+  adbc_validation::Handle<struct AdbcDatabase> database;
+  ASSERT_THAT(AdbcDatabaseNew(&database.value, &error), IsOkStatus(&error));
+  ASSERT_THAT(AdbcDatabaseSetOption(&database.value, "uri", uri, &error),
+              IsOkStatus(&error));
+  ASSERT_THAT(AdbcDatabaseInit(&database.value, &error), IsOkStatus(&error));
+  ASSERT_THAT(AdbcDatabaseSetOption(&database.value, ADBC_MOTHERDUCK_OPTION_AUTH_TYPE,
+                                    "browser", &error),
+              IsOkStatus(&error));
+  EXPECT_THAT(adbc_validation::DatabaseGetOption(
+                  &database.value, ADBC_MOTHERDUCK_OPTION_AUTH_TYPE, &error),
+              ::testing::Optional(std::string("token")));
+}
+
 TEST_F(PostgresDatabaseTest, RejectedTokensAreAuthFailures) {
   // Browser login recognizes a rejected token by the endpoint's error text, so
   // check that text against the real endpoint.
