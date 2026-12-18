@@ -59,7 +59,10 @@ struct LoginOptions {
   std::chrono::seconds timeout{};
 };
 
-/// \brief The MotherDuck API origin: https://api.motherduck.com, or the host in
+/// \brief The production MotherDuck API.
+inline constexpr std::string_view kDefaultApiOrigin = "https://api.motherduck.com";
+
+/// \brief The MotherDuck API origin: kDefaultApiOrigin, or the host in
 ///   motherduck_host (or MOTHERDUCK_HOST).
 std::string ApiOrigin();
 

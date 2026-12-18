@@ -54,10 +54,12 @@ class JsonObject {
 ///   removed if token is nullopt, keeping the file's other members, such as
 ///   other tools' saved profiles.
 ///
-/// \param existing The file's text. Empty, or not a JSON object, starts anew.
-/// \return nullopt if existing has a version other than 1, which this driver
-///   mustn't rewrite, or token isn't valid UTF-8. Empty if only the version
-///   is left, so the file can be deleted.
+/// \param existing The file's text, which may start with a UTF-8 byte order
+///   mark. Empty or blank starts a new file.
+/// \return nullopt if existing isn't a JSON object, or has a version other than
+///   1: another tool may be writing it, or it's in a format this driver doesn't
+///   know, so it mustn't be replaced. Also nullopt if token isn't valid UTF-8.
+///   Empty if only the version is left, so the file can be deleted.
 std::optional<std::string> UpdateCredentialsJson(std::string_view existing,
                                                  std::optional<std::string_view> token);
 

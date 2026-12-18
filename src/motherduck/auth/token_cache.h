@@ -156,8 +156,12 @@ void RemoveLoginAnnouncement(const std::filesystem::path& path);
 bool OthersCanWrite(uint32_t mode, uint32_t owner, uint32_t group, uint32_t user,
                     std::optional<uint32_t> private_group);
 
-/// \brief $MOTHERDUCK_HOME/credentials.json, or ~/.motherduck/credentials.json.
-Status CredentialsPath(std::filesystem::path* path);
+/// \brief The credentials file in $MOTHERDUCK_HOME, or ~/.motherduck:
+///   credentials.json for the production API, which other MotherDuck tools share,
+///   and credentials.<host>.json for another api_origin, such as staging's, so
+///   its tokens never replace or delete production's.
+Status CredentialsPath(std::filesystem::path* path,
+                       std::string_view api_origin = kDefaultApiOrigin);
 
 /// \brief The saved token, or nullopt if the file is missing or not a credentials
 ///   file.

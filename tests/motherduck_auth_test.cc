@@ -266,10 +266,28 @@ TEST(MotherDuckJsonTest, NewCredentialsFile) {
   const std::string expected =
       "{\n  \"version\": 1,\n  \"motherduck_token\": \"a.b/c\\\"d\"\n}\n";
   EXPECT_EQ(UpdateCredentialsJson("", "a.b/c\"d"), expected);
-  // Not a JSON object: start anew.
-  EXPECT_EQ(UpdateCredentialsJson("not json", "a.b/c\"d"), expected);
-  EXPECT_EQ(UpdateCredentialsJson("[1]", "a.b/c\"d"), expected);
+  EXPECT_EQ(UpdateCredentialsJson(" \n", "a.b/c\"d"), expected);
   EXPECT_EQ(UpdateCredentialsJson("", "\xff"), std::nullopt);
+}
+
+TEST(MotherDuckJsonTest, LeavesWhatIsntAJsonObjectAlone) {
+  // Another tool may be writing it, or it's in a format this driver doesn't
+  // know: replacing it would lose what's in it.
+  using adbcpq::auth::UpdateCredentialsJson;
+  for (const char* existing : {"not json", "[1]", "{\"version\": 1,", "\"text\""}) {
+    EXPECT_EQ(UpdateCredentialsJson(existing, "new"), std::nullopt) << existing;
+    EXPECT_EQ(UpdateCredentialsJson(existing, std::nullopt), std::nullopt) << existing;
+  }
+}
+
+TEST(MotherDuckJsonTest, ReadsFileWithByteOrderMark) {
+  using adbcpq::auth::UpdateCredentialsJson;
+  EXPECT_EQ(
+      UpdateCredentialsJson("\xEF\xBB\xBF{\"version\":1,\"profiles\":{}}", "t"),
+      "{\n  \"version\": 1,\n  \"motherduck_token\": \"t\",\n  \"profiles\": {}\n}\n");
+  EXPECT_EQ(JsonObject::Parse("\xEF\xBB\xBF{\"motherduck_token\":\"t\"}")
+                .GetString("motherduck_token"),
+            "t");
 }
 
 TEST(MotherDuckJsonTest, UpdateKeepsOtherMembers) {
@@ -556,6 +574,32 @@ TEST_F(CredentialsFileTest, PathFromMotherDuckHome) {
   EXPECT_EQ(path, path_);
 }
 
+TEST_F(CredentialsFileTest, PathPerApiHost) {
+  // Only the production API's tokens go in the file other tools share.
+  fs::path path;
+  ASSERT_TRUE(adbcpq::auth::CredentialsPath(&path, adbcpq::auth::kDefaultApiOrigin).ok());
+  EXPECT_EQ(path, path_);
+  ASSERT_TRUE(
+      adbcpq::auth::CredentialsPath(&path, "https://api.staging.motherduck.com").ok());
+  EXPECT_EQ(path, dir_.path() / "credentials.api.staging.motherduck.com.json");
+  ASSERT_TRUE(adbcpq::auth::CredentialsPath(&path, "https://Local/../Host:8443").ok());
+  EXPECT_EQ(path, dir_.path() / "credentials.local_.._host_8443.json");
+}
+
+TEST_F(CredentialsFileTest, LoadsFileWithByteOrderMark) {
+  WriteFile(path_, "\xEF\xBB\xBF{\"version\":1,\"motherduck_token\":\"bom-token\"}");
+  EXPECT_EQ(adbcpq::auth::LoadSavedToken(path_), "bom-token");
+}
+
+TEST_F(CredentialsFileTest, SaveLeavesUnparseableFileAlone) {
+  const std::string partial = R"({"version": 1, "profiles": {"a": )";
+  WriteFile(path_, partial);
+  const Status status = adbcpq::auth::SaveToken(path_, "md-token");
+  EXPECT_FALSE(status.ok());
+  EXPECT_THAT(status.message(), HasSubstr("left as is"));
+  EXPECT_EQ(ReadFile(path_), partial);
+}
+
 TEST_F(CredentialsFileTest, RelativeMotherDuckHome) {
   ScopedEnv relative("MOTHERDUCK_HOME", "relative/dir");
   fs::path path;
@@ -735,8 +779,27 @@ class TokenCacheTest : public LoginTest {
 
   TempDir dir_;
   ScopedEnv home_{"MOTHERDUCK_HOME", dir_.path().string().c_str()};
-  fs::path path_ = dir_.path() / "credentials.json";
+  // The fixture's API is https://api.test, which isn't production's.
+  fs::path path_ = dir_.path() / "credentials.api.test.json";
 };
+
+TEST_F(TokenCacheTest, OtherApiHostLeavesProductionTokenAlone) {
+  // A production token another tool saved, which the test API rejects.
+  const fs::path production = dir_.path() / "credentials.json";
+  ASSERT_TRUE(adbcpq::auth::SaveToken(production, "production-token").ok());
+  http_->Respond(kLookupUserWithTokenUrl, 403, R"({"errMessage":"Invalid token"})");
+  RespondWithLogin();
+  TokenCache cache = MakeCache();
+  Credentials credentials;
+  ASSERT_TRUE(cache.Get(/*need_host=*/false, &credentials).ok());
+  // It logged in, rather than trying the production token.
+  EXPECT_EQ(credentials.token, "md-token");
+  EXPECT_TRUE(credentials.fresh);
+  // Not this cache's token, so rejecting it changes nothing.
+  cache.Reject("production-token");
+  EXPECT_EQ(adbcpq::auth::LoadSavedToken(production), "production-token");
+  EXPECT_EQ(adbcpq::auth::LoadSavedToken(path_), "md-token");
+}
 
 #ifndef _WIN32
 TEST_F(TokenCacheTest, RefusesDirectoryOthersCanWrite) {

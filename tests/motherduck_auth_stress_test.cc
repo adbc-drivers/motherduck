@@ -232,7 +232,8 @@ TEST_F(AuthStressTest, DatabasesShareOneLoginThroughTheFile) {
 TEST_F(AuthStressTest, ExpiredTokenSharesOneLogin) {
   for (const bool need_host : {true, false}) {
     SCOPED_TRACE(need_host ? "host looked up" : "host in the URI");
-    ASSERT_TRUE(adbcpq::auth::SaveToken(home_ / "credentials.json", "old-token").ok());
+    ASSERT_TRUE(
+        adbcpq::auth::SaveToken(home_ / "credentials.api.test.json", "old-token").ok());
     server_->Allow("old-token");
     std::shared_ptr<TokenCache> cache = MakeCache(120s);
     Credentials warm;

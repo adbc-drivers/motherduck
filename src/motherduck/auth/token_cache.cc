@@ -432,7 +432,21 @@ bool OthersCanWrite(uint32_t mode, uint32_t owner, uint32_t group, uint32_t user
   return (mode & kGroupWrite) != 0 && private_group != group;
 }
 
-Status CredentialsPath(fs::path* path) {
+Status CredentialsPath(fs::path* path, std::string_view api_origin) {
+  std::string name = "credentials.json";
+  if (api_origin != kDefaultApiOrigin) {
+    // The host (and port), as a file name.
+    std::string_view host = api_origin;
+    if (host.rfind("https://", 0) == 0) host.remove_prefix(8);
+    name = "credentials.";
+    for (char c : host) {
+      const char lower = (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+      const bool safe = (lower >= 'a' && lower <= 'z') ||
+                        (lower >= '0' && lower <= '9') || lower == '.' || lower == '-';
+      name += safe ? lower : '_';
+    }
+    name += ".json";
+  }
   if (auto home = MotherDuckHome()) {
     // A relative path would silently put credentials somewhere unexpected.
     if (!home->is_absolute()) {
@@ -440,7 +454,7 @@ Status CredentialsPath(fs::path* path) {
                     "[motherduck] MOTHERDUCK_HOME must be an absolute path, got \"" +
                         PathString(*home) + "\"");
     }
-    *path = *home / "credentials.json";
+    *path = *home / name;
     return Status::Ok();
   }
   auto home = HomeDirectory();
@@ -449,7 +463,7 @@ Status CredentialsPath(fs::path* path) {
                   "[motherduck] Could not find the home directory for the MotherDuck "
                   "credentials file; set MOTHERDUCK_HOME");
   }
-  *path = *home / ".motherduck" / "credentials.json";
+  *path = *home / ".motherduck" / name;
   return Status::Ok();
 }
 
@@ -486,7 +500,9 @@ Status SaveToken(const fs::path& path, std::string_view token) {
   if (!contents) {
     return Status(ADBC_STATUS_INVALID_ARGUMENT,
                   "[motherduck] Could not save the MotherDuck token in " +
-                      PathString(path) + ", which has an unknown version");
+                      PathString(path) +
+                      ", which isn't a credentials file this driver can update "
+                      "(not a JSON object, or another version), so it's left as is");
   }
   return ReplacePrivateFile(path, *contents);
 }
@@ -552,7 +568,7 @@ Status TokenCache::Get(bool need_host, Credentials* credentials, uint64_t since)
   std::lock_guard<std::mutex> lock(Shared().mutex);
   const Deadline deadline = LockDeadline();
   fs::path path;
-  UNWRAP_STATUS(CredentialsPath(&path));
+  UNWRAP_STATUS(CredentialsPath(&path, options_.api_origin));
   UNWRAP_STATUS(CheckDirectory(path.parent_path()));
 
   // An expired token is used anyway: the server rejects it, and the caller logs
@@ -598,7 +614,8 @@ bool TokenCache::Reject(const std::string& token) {
     return false;
   }
   fs::path path;
-  if (CredentialsPath(&path).ok() && CheckDirectory(path.parent_path()).ok()) {
+  if (CredentialsPath(&path, options_.api_origin).ok() &&
+      CheckDirectory(path.parent_path()).ok()) {
     ForgetLocked(path, deadline);
   } else {
     token_.clear();

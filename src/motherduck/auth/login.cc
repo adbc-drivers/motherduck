@@ -290,7 +290,7 @@ std::string ApiOrigin() {
   for (const char* name : {"motherduck_host", "MOTHERDUCK_HOST"}) {
     if (std::optional<std::string> host = GetEnvUtf8(name)) return "https://" + *host;
   }
-  return "https://api.motherduck.com";
+  return std::string(kDefaultApiOrigin);
 }
 
 Status DeviceLogin(const LoginEnvironment& env, const LoginOptions& options,

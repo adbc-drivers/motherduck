@@ -17,12 +17,20 @@
 #include <cstdlib>
 #include <limits>
 #include <memory>
+#include <string_view>
 
 #include <yyjson.h>
 
 namespace adbcpq::auth {
 
 namespace {
+
+// text without a UTF-8 byte order mark, which some editors put in front.
+std::string_view SkipBom(std::string_view text) {
+  constexpr std::string_view kBom = "\xEF\xBB\xBF";
+  if (text.substr(0, kBom.size()) == kBom) text.remove_prefix(kBom.size());
+  return text;
+}
 
 // The value of a member of the document's root object, or null.
 yyjson_val* Member(yyjson_doc* doc, const char* key) {
@@ -34,6 +42,7 @@ yyjson_val* Member(yyjson_doc* doc, const char* key) {
 void JsonObject::Deleter::operator()(yyjson_doc* doc) const { yyjson_doc_free(doc); }
 
 JsonObject JsonObject::Parse(std::string_view text) {
+  text = SkipBom(text);
   // Without flags, yyjson accepts only standard JSON and rejects trailing content.
   JsonObject result(yyjson_read(text.data(), text.size(), YYJSON_READ_NOFLAG));
   if (!result.valid() || !yyjson_is_obj(yyjson_doc_get_root(result.doc_.get()))) {
@@ -70,19 +79,19 @@ std::optional<std::string> UpdateCredentialsJson(std::string_view existing,
                                                  std::optional<std::string_view> token) {
   std::unique_ptr<yyjson_mut_doc, decltype(&yyjson_mut_doc_free)> doc(
       nullptr, yyjson_mut_doc_free);
-  if (!existing.empty()) {
+  existing = SkipBom(existing);
+  if (existing.find_first_not_of(" \t\r\n") != std::string_view::npos) {
     std::unique_ptr<yyjson_doc, decltype(&yyjson_doc_free)> parsed(
         yyjson_read(existing.data(), existing.size(), YYJSON_READ_NOFLAG),
         yyjson_doc_free);
     yyjson_val* root = parsed ? yyjson_doc_get_root(parsed.get()) : nullptr;
-    if (yyjson_is_obj(root)) {
-      yyjson_val* version = yyjson_obj_get(root, "version");
-      if (version && !(yyjson_is_int(version) && yyjson_get_int(version) == 1)) {
-        return std::nullopt;
-      }
-      doc.reset(yyjson_doc_mut_copy(parsed.get(), nullptr));
-      if (!doc) return std::nullopt;
+    if (!yyjson_is_obj(root)) return std::nullopt;
+    yyjson_val* version = yyjson_obj_get(root, "version");
+    if (version && !(yyjson_is_int(version) && yyjson_get_int(version) == 1)) {
+      return std::nullopt;
     }
+    doc.reset(yyjson_doc_mut_copy(parsed.get(), nullptr));
+    if (!doc) return std::nullopt;
   }
   if (!doc) {
     doc.reset(yyjson_mut_doc_new(nullptr));
