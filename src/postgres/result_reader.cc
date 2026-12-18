@@ -34,6 +34,7 @@
 #include "copy/reader.h"
 #include "driver/common/utils.h"
 #include "driver/framework/status.h"
+#include "record_inference.h"
 #include "statement_split.h"
 
 namespace adbcpq {
@@ -266,8 +267,12 @@ Status PqResultArrayReader::Initialize(int64_t* rows_affected) {
 
   for (int i = 0; i < helper_.NumColumns(); i++) {
     PostgresType child_type;
-    UNWRAP_ERRNO(Internal,
-                 type_resolver_->FindWithDefault(helper_.FieldType(i), &child_type));
+    if (AnonymousRecordInference::Applies(helper_.FieldType(i))) {
+      child_type = InferAnonymousRecordType(i);
+    } else {
+      UNWRAP_ERRNO(Internal,
+                   type_resolver_->FindWithDefault(helper_.FieldType(i), &child_type));
+    }
 
     child_type = child_type.WithFieldName(ResultColumnName(helper_.FieldName(i)))
                      .WithTypeModifier(helper_.FieldTypeModifier(i));
@@ -320,6 +325,20 @@ int64_t RowBytes(PqResultRow row, int columns) {
 }
 
 }  // namespace
+
+PostgresType PqResultArrayReader::InferAnonymousRecordType(int column) {
+  // helper_ holds the first result: the whole result, the first streamed
+  // packet, or the first bound execution that returned rows. Later rows that
+  // disagree with what these show fail in the record reader.
+  AnonymousRecordInference inference(helper_.FieldType(column));
+  const int rows = helper_.HasResult() ? helper_.NumRows() : 0;
+  for (int row = 0; row < rows && !inference.Complete(); row++) {
+    PqRecord value = helper_.Row(row)[column];
+    inference.Observe(reinterpret_cast<const uint8_t*>(value.data),
+                      value.is_null ? -1 : value.len);
+  }
+  return inference.Resolve(*type_resolver_);
+}
 
 Status PqResultArrayReader::PrepareWithParamTypes() {
   return helper_.Prepare(bind_stream_->param_types);

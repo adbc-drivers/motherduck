@@ -782,6 +782,9 @@ AdbcStatusCode PostgresStatement::ExecuteSchema(struct ArrowSchema* schema,
 
   RAISE_STATUS(error, helper.DescribePrepared());
 
+  // A description has no rows, so an anonymous record column (such as
+  // ROW(1, 'a')) stays opaque here. ExecuteQuery infers its fields from the
+  // rows (see record_inference.h), so the two schemas differ for such columns.
   PostgresType output_type;
   RAISE_STATUS(error, helper.ResolveOutputTypes(*type_resolver_, &output_type));
 

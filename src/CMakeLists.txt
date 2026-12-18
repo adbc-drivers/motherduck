@@ -25,6 +25,7 @@ add_library(adbc_driver_motherduck_impl STATIC
             postgres/error.cc
             postgres/database.cc
             postgres/result_helper.cc
+            postgres/record_inference.cc
             postgres/result_reader.cc
             postgres/statement.cc
             postgres/type_resolver_init.cc

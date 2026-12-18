@@ -171,6 +171,12 @@ application from the PostgreSQL driver, review the differences below:
 - **Results and errors.** DML and DDL return an empty stream, and `rows_affected`
   for `UPDATE` and `DELETE` is the number of rows changed. Data conversion
   errors map to `INTERNAL` instead of `INVALID_DATA`.
+- **Anonymous records.** `ROW(...)` values arrive as PostgreSQL anonymous
+  records. They are returned as structs with fields named `f1`, `f2`, and so on,
+  and lists of them as lists of structs. The fields are inferred from the first
+  rows the server sends, so `ExecuteSchema`, and a record that is NULL in all
+  of those rows, return the raw bytes instead. A later row whose fields have
+  different types fails the read.
 - **Missing features.** Bulk ingest, COPY result reads, statistics, and others
   don't work; the feature table below shows what is supported.
 

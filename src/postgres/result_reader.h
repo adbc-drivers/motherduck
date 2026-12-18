@@ -169,6 +169,9 @@ class PqResultArrayReader : public std::enable_shared_from_this<PqResultArrayRea
   virtual Status ResolveNullParamTypes();
   // Reconcile the bind stream with the prepared statement's parameter types
   Status ReconcileWithPreparedParamTypes();
+  // The type of an anonymous record column (or array of them), inferred from
+  // the rows of the first result. See record_inference.h.
+  PostgresType InferAnonymousRecordType(int column);
   // The name to give a result column the server named name
   virtual std::string ResultColumnName(std::string name) const { return name; }
 
