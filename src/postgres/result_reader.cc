@@ -413,10 +413,16 @@ Status PqResultArrayReader::OpenRowStream() {
   // belongs to the caller, so join it instead of committing it here.
   const bool autocommit =
       connection_ != nullptr ? connection_->autocommit() : autocommit_;
-  if (autocommit && PQtransactionStatus(conn_) == PQTRANS_IDLE) {
+  const PGTransactionStatusType txn_status = PQtransactionStatus(conn_);
+  if (autocommit && txn_status == PQTRANS_IDLE) {
     Status begin = helper_.ExecuteCancellable("BEGIN");
     if (!begin.ok()) return begin;
     own_txn_ = true;
+  } else if (autocommit && txn_status != PQTRANS_INTRANS &&
+             txn_status != PQTRANS_INERROR) {
+    return Status::InvalidState(
+        "[libpq] Cannot run a multi-statement query: the connection's transaction "
+        "state is unknown");
   }
 
   for (size_t i = 0; i + 1 < statements.size(); i++) {
