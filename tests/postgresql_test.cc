@@ -2730,6 +2730,99 @@ TEST_F(PostgresStatementTest, MotherDuckTypesResolve) {
             "{'a': 1}");
 }
 
+// ROW() values arrive as anonymous records (OID 2249). Their fields are inferred
+// from the rows: NULL records are skipped, and nested records and lists of
+// records become structs.
+TEST_F(PostgresStatementTest, MotherDuckAnonymousRecords) {
+  ASSERT_THAT(AdbcStatementNew(&connection, &statement, &error), IsOkStatus(&error));
+  ASSERT_THAT(AdbcStatementSetSqlQuery(
+                  &statement,
+                  "SELECT CASE WHEN i = 0 THEN NULL "
+                  "ELSE ROW(i, 'x' || i, ROW(i * 2, NULL::VARCHAR)) END AS r, "
+                  "[ROW(i, 'a'), NULL] AS ra FROM range(3) t(i) ORDER BY i",
+                  &error),
+              IsOkStatus(&error));
+
+  adbc_validation::StreamReader reader;
+  ASSERT_THAT(AdbcStatementExecuteQuery(&statement, &reader.stream.value,
+                                        &reader.rows_affected, &error),
+              IsOkStatus(&error));
+  ASSERT_NO_FATAL_FAILURE(reader.GetSchema());
+  char buf[1024];
+  ArrowSchemaToString(&reader.schema.value, buf, sizeof(buf), /*recursive=*/1);
+  EXPECT_STREQ(buf,
+               "struct<r: struct<f1: int64, f2: string, f3: struct<f1: int64, f2: "
+               "string>>, ra: list<item: struct<f1: int64, f2: string>>>");
+
+  ASSERT_NO_FATAL_FAILURE(reader.Next());
+  ASSERT_EQ(reader.array->length, 3);
+  const ArrowArrayView* r = reader.array_view->children[0];
+  EXPECT_TRUE(ArrowArrayViewIsNull(r, 0));
+  for (int64_t row = 1; row < 3; row++) {
+    SCOPED_TRACE(row);
+    EXPECT_FALSE(ArrowArrayViewIsNull(r, row));
+    EXPECT_EQ(ArrowArrayViewGetIntUnsafe(r->children[0], row), row);
+    ArrowStringView text = ArrowArrayViewGetStringUnsafe(r->children[1], row);
+    EXPECT_EQ(std::string(text.data, static_cast<size_t>(text.size_bytes)),
+              "x" + std::to_string(row));
+    const ArrowArrayView* nested = r->children[2];
+    EXPECT_EQ(ArrowArrayViewGetIntUnsafe(nested->children[0], row), row * 2);
+    EXPECT_TRUE(ArrowArrayViewIsNull(nested->children[1], row));
+  }
+
+  const ArrowArrayView* ra = reader.array_view->children[1];
+  EXPECT_EQ(ArrowArrayViewListChildOffset(ra, 3), 6);
+  const ArrowArrayView* items = ra->children[0];
+  EXPECT_FALSE(ArrowArrayViewIsNull(items, 4));
+  EXPECT_TRUE(ArrowArrayViewIsNull(items, 5));
+  EXPECT_EQ(ArrowArrayViewGetIntUnsafe(items->children[0], 4), 2);
+
+  ASSERT_NO_FATAL_FAILURE(reader.Next());
+  EXPECT_EQ(reader.array->release, nullptr);
+}
+
+// A record that is always NULL shows no fields, so it stays opaque. So does
+// ExecuteSchema, which has no rows to infer from.
+TEST_F(PostgresStatementTest, MotherDuckAnonymousRecordsWithoutRows) {
+  const auto expect_opaque = [](const ArrowSchema* field) {
+    EXPECT_STREQ(field->format, "z");
+    ArrowStringView typname = {nullptr, 0};
+    ASSERT_EQ(ArrowMetadataGetValue(field->metadata,
+                                    ArrowCharView("ADBC:postgresql:typname"), &typname),
+              NANOARROW_OK);
+    ASSERT_NE(typname.data, nullptr);
+    EXPECT_EQ(std::string(typname.data, static_cast<size_t>(typname.size_bytes)),
+              "unnamed<oid:2249>");
+  };
+
+  ASSERT_THAT(AdbcStatementNew(&connection, &statement, &error), IsOkStatus(&error));
+  ASSERT_THAT(
+      AdbcStatementSetSqlQuery(
+          &statement, "SELECT CASE WHEN i < 0 THEN ROW(i) END AS r FROM range(2) t(i)",
+          &error),
+      IsOkStatus(&error));
+  {
+    adbc_validation::StreamReader reader;
+    ASSERT_THAT(AdbcStatementExecuteQuery(&statement, &reader.stream.value,
+                                          &reader.rows_affected, &error),
+                IsOkStatus(&error));
+    ASSERT_NO_FATAL_FAILURE(reader.GetSchema());
+    ASSERT_EQ(reader.schema->n_children, 1);
+    expect_opaque(reader.schema->children[0]);
+    ASSERT_NO_FATAL_FAILURE(reader.Next());
+    ASSERT_EQ(reader.array->length, 2);
+    EXPECT_TRUE(ArrowArrayViewIsNull(reader.array_view->children[0], 0));
+  }
+
+  ASSERT_THAT(AdbcStatementSetSqlQuery(&statement, "SELECT ROW(1, 'a') AS r", &error),
+              IsOkStatus(&error));
+  nanoarrow::UniqueSchema schema;
+  ASSERT_THAT(AdbcStatementExecuteSchema(&statement, schema.get(), &error),
+              IsOkStatus(&error));
+  ASSERT_EQ(schema->n_children, 1);
+  expect_opaque(schema->children[0]);
+}
+
 // A query that quotes the typing error must still report its own error.
 TEST_F(PostgresStatementTest, MotherDuckPrepareErrorQuotingTypingError) {
   ASSERT_THAT(AdbcStatementNew(&connection, &statement, &error), IsOkStatus(&error));

@@ -124,6 +124,13 @@ enum class PostgresTypeId {
   kUnnamedArrowOpaque
 };
 
+// The built-in OIDs of the anonymous record pseudo-type and its array type.
+// They are fixed in every PostgreSQL release. An anonymous record (such as
+// ROW(1, 'a')) has no pg_type entry of its own, so its fields are inferred from
+// result values (see record_inference.h).
+constexpr uint32_t kAnonymousRecordOid = 2249;
+constexpr uint32_t kAnonymousRecordArrayOid = 2287;
+
 // Returns the receive function name as defined in the typrecieve column
 // of the pg_type table. This name is the one that gets used to look up
 // the PostgresTypeId.
