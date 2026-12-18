@@ -408,10 +408,12 @@ Status PqResultArrayReader::OpenRowStream() {
   // can ask for those. It also accepts one statement. An explicit transaction
   // keeps the earlier statements from committing when a later one fails.
   // The connection's flag wins. The member defaults to on so a caller that
-  // never sets it still gets one transaction.
+  // never sets it still gets one transaction. A transaction the caller opened
+  // with BEGIN as SQL already holds the statements together, and its COMMIT
+  // belongs to the caller, so join it instead of committing it here.
   const bool autocommit =
       connection_ != nullptr ? connection_->autocommit() : autocommit_;
-  if (autocommit) {
+  if (autocommit && PQtransactionStatus(conn_) == PQTRANS_IDLE) {
     Status begin = helper_.ExecuteCancellable("BEGIN");
     if (!begin.ok()) return begin;
     own_txn_ = true;
