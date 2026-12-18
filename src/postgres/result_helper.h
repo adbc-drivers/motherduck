@@ -165,12 +165,15 @@ class PqResultHelper {
   bool streaming() const { return streaming_; }
   void SetCancelFlag(const std::atomic<bool>* flag) { cancel_flag_ = flag; }
   // Discard an open read. cancel_if_blocked stops a read the server has not
-  // finished. Leaving it false lets that read finish so an owned transaction
-  // can commit.
+  // finished. Leaving it false lets that read finish.
   bool Finish(bool cancel_if_blocked) {
     stop_if_blocked_ = cancel_if_blocked;
     return AbandonStream();
   }
+  // Whether a cancel stopped the query: the server answered it with
+  // query_canceled. A cancel that reached a query the server had already
+  // finished does not count.
+  bool query_cancelled() const { return query_cancelled_; }
   // Free result memory without talking to the server. Used after PQfinish.
   void DiscardLocal();
   Status ExecuteCopy();
@@ -248,8 +251,10 @@ class PqResultHelper {
   std::string query_;
   bool streaming_ = false;
   bool cancel_sent_ = false;
-  // Set for a cleanup that may cancel a blocked read. An owned transaction
-  // leaves this false so the server can finish the script and commit.
+  bool query_cancelled_ = false;
+  // Set for a cleanup that may cancel a blocked read. Taking the connection
+  // back for another command leaves this false for an owned transaction, so
+  // the server can finish the script and commit.
   bool stop_if_blocked_ = false;
   const std::atomic<bool>* cancel_flag_ = nullptr;
   Format param_format_ = Format::kText;

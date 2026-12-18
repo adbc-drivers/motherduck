@@ -495,6 +495,14 @@ AdbcStatusCode PostgresConnection::Commit(struct AdbcError* error) {
     // issue a warning on the server side
     return ADBC_STATUS_OK;
   }
+  if (txn_status == PQTRANS_INERROR) {
+    // PostgreSQL answers COMMIT here with ROLLBACK and reports success. Leave
+    // the transaction for the caller to roll back instead of hiding the loss.
+    InternalAdbcSetError(error, "%s",
+                         "[libpq] Failed to commit: the transaction was aborted by an "
+                         "earlier error or cancel; roll it back");
+    return ADBC_STATUS_INVALID_STATE;
+  }
 
   PGresult* result = PQexec(conn_, "COMMIT");
   if (PQresultStatus(result) != PGRES_COMMAND_OK) {
@@ -503,6 +511,16 @@ AdbcStatusCode PostgresConnection::Commit(struct AdbcError* error) {
             .ToAdbc(error);
     PQclear(result);
     return code;
+  }
+  // PostgreSQL reports the COMMIT of an aborted transaction as ROLLBACK. The
+  // status check above catches that case first; this keeps a missed one from
+  // passing as a commit.
+  if (std::strcmp(PQcmdStatus(result), "ROLLBACK") == 0) {
+    PQclear(result);
+    InternalAdbcSetError(error, "%s",
+                         "[libpq] Failed to commit: the server rolled the transaction "
+                         "back");
+    return ADBC_STATUS_INVALID_STATE;
   }
   PQclear(result);
   return ADBC_STATUS_OK;

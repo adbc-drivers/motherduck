@@ -38,7 +38,7 @@
 
 namespace adbcpq {
 
-Status PqResultArrayReader::Close() {
+Status PqResultArrayReader::Close(bool stream_released) {
   if (closed_) return Status::Ok();
   if (connection_ != nullptr && connection_->disconnected()) {
     helper_.DiscardLocal();
@@ -47,12 +47,19 @@ Status PqResultArrayReader::Close() {
   }
   closed_ = true;
   const bool user_cancel = cancel_requested_.load();
-  // Cancel only a statement that has no transaction to preserve. Cancelling
-  // inside the caller's transaction aborts it. An owned script drains, then
-  // commits unless the caller cancelled or a row failed to convert.
-  const bool cancel_if_blocked = user_cancel || (autocommit_ && !own_txn_);
+  // ADBC 1.1: releasing a stream before it is fully read is equivalent to
+  // AdbcStatementCancel. A released stream cancels what the server is still
+  // sending, whoever owns the transaction; inside the caller's transaction
+  // that aborts it, as AdbcStatementCancel would. Another command taking the
+  // connection back is not a release: it cancels only a statement with no
+  // transaction to preserve, and lets an owned script finish and commit.
+  const bool cancel_if_blocked =
+      stream_released || user_cancel || (autocommit_ && !own_txn_);
   const bool failed = helper_.Finish(cancel_if_blocked) || script_failed_;
-  Status ended = EndOwnedTransaction(!(failed || user_cancel));
+  // Roll back only if the cancel stopped the query. A script the server had
+  // already finished when the cancel arrived still commits.
+  const bool cancelled = user_cancel || helper_.query_cancelled();
+  Status ended = EndOwnedTransaction(!(failed || cancelled));
   // Both COMMIT and ROLLBACK failed. The connection rolls this back before
   // the next command, since this reader is about to be destroyed.
   if (own_txn_) {
@@ -304,7 +311,9 @@ void ReleaseResultStream(struct ArrowArrayStream* stream) {
   auto* holder = static_cast<ResultStream*>(stream->private_data);
   // Finish libpq work on the thread releasing the stream, while this
   // reference still keeps the reader alive.
-  if (holder != nullptr && holder->reader != nullptr) holder->reader->Close();
+  if (holder != nullptr && holder->reader != nullptr) {
+    holder->reader->Close(/*stream_released=*/true);
+  }
   delete holder;
   stream->private_data = nullptr;
   stream->release = nullptr;

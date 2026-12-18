@@ -131,6 +131,7 @@ bool PqResultHelper::AbandonStream() {
   if (!streaming_ && pending_.empty()) return false;
   const auto failed_script = [this](const PGresult* result) {
     if (!IsFailure(result)) return false;
+    if (IsCancelError(result)) query_cancelled_ = true;
     // A cancel this drain sent, so the connection can be reused, is not a
     // failed script. A user cancel still is.
     if (IsCancelError(result) && (cancel_flag_ == nullptr || !cancel_flag_->load())) {
