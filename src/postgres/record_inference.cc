@@ -144,7 +144,10 @@ struct AnonymousRecordInference::Node {
     for (int32_t i = 0; i < n_dim; i++) {
       int32_t size;
       int32_t lower_bound;
-      if (!value.ReadInt32(&size) || !value.ReadInt32(&lower_bound) || size < 0) {
+      // The array reader accepts only lower bounds of 0 and 1, so keep any
+      // other array opaque rather than fail the read.
+      if (!value.ReadInt32(&size) || !value.ReadInt32(&lower_bound) || size < 0 ||
+          (lower_bound != 0 && lower_bound != 1)) {
         return false;
       }
       n_items *= size;
