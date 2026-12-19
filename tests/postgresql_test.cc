@@ -697,6 +697,57 @@ TEST_F(PostgresDatabaseTest, InitRejectsBadCredentials) {
               IsStatus(ADBC_STATUS_IO, &error));
 }
 
+TEST_F(PostgresDatabaseTest, AuthTypeAfterInitReportsInitsMode) {
+  // Init in token mode fixes the mode; a later change has no effect, so it isn't
+  // reported either.
+  const char* uri = std::getenv("ADBC_POSTGRESQL_TEST_URI");
+  ASSERT_NE(uri, nullptr) << "Must provide env var ADBC_POSTGRESQL_TEST_URI";
+  adbc_validation::Handle<struct AdbcDatabase> database;
+  ASSERT_THAT(AdbcDatabaseNew(&database.value, &error), IsOkStatus(&error));
+  ASSERT_THAT(AdbcDatabaseSetOption(&database.value, "uri", uri, &error),
+              IsOkStatus(&error));
+  ASSERT_THAT(AdbcDatabaseInit(&database.value, &error), IsOkStatus(&error));
+  ASSERT_THAT(AdbcDatabaseSetOption(&database.value, ADBC_MOTHERDUCK_OPTION_AUTH_TYPE,
+                                    "browser", &error),
+              IsOkStatus(&error));
+  EXPECT_THAT(adbc_validation::DatabaseGetOption(
+                  &database.value, ADBC_MOTHERDUCK_OPTION_AUTH_TYPE, &error),
+              ::testing::Optional(std::string("token")));
+}
+
+TEST_F(PostgresDatabaseTest, RejectedTokensAreAuthFailures) {
+  // Browser login recognizes a rejected token by the endpoint's error text, so
+  // check that text against the real endpoint.
+  const char* uri = std::getenv("ADBC_POSTGRESQL_TEST_URI");
+  ASSERT_NE(uri, nullptr) << "Must provide env var ADBC_POSTGRESQL_TEST_URI";
+  const std::string tokens[] = {
+      // Not a JWT. Not a word of the error either, which the driver scrubs the
+      // token from.
+      "not-a-jwt",
+      // A JWT with a session claim, so the endpoint validates it, but a forged
+      // signature.
+      "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9."
+      "eyJzZXNzaW9uIjoiYWRiYy1jaSIsInVzZXJJZCI6IjAwMDAwMDAwLTAwMDAtMDAwMC0wMDAwLTAwMDAwM"
+      "DAwMDAwMCJ9.bm90LWEtc2lnbmF0dXJl",
+  };
+  for (const std::string& token : tokens) {
+    // The password option takes precedence over a password in the URI and
+    // MOTHERDUCK_TOKEN. (A URI's query can't hold a token.)
+    adbc_validation::Handle<struct AdbcDatabase> database;
+    ASSERT_THAT(AdbcDatabaseNew(&database.value, &error), IsOkStatus(&error));
+    ASSERT_THAT(AdbcDatabaseSetOption(&database.value, "uri", uri, &error),
+                IsOkStatus(&error));
+    ASSERT_THAT(AdbcDatabaseSetOption(&database.value, ADBC_OPTION_PASSWORD,
+                                      token.c_str(), &error),
+                IsOkStatus(&error));
+    ASSERT_THAT(AdbcDatabaseInit(&database.value, &error),
+                IsStatus(ADBC_STATUS_IO, &error));
+    ASSERT_NE(error.message, nullptr);
+    EXPECT_TRUE(adbcpq::IsAuthFailure(error.message)) << error.message;
+    error.release(&error);
+  }
+}
+
 // A uniquely named file in the temp directory, removed when the object is.
 // A uniquely named file in the temp directory holding contents, readable only
 // by its owner from the moment it exists, and removed when the object is. The
