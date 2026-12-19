@@ -82,7 +82,9 @@ class PqResultArrayReader : public std::enable_shared_from_this<PqResultArrayRea
   // committed fails the next read of this stream, not the next command.
   void ReleaseConnection();
   // Finish an open read on this thread. Safe to call more than once.
-  Status Close();
+  // stream_released: the caller released the stream, which ADBC treats as
+  // AdbcStatementCancel. Otherwise another command is taking the connection.
+  Status Close(bool stream_released = false);
   // Thread-safe. Sets the cancel flag. The reading thread sends the cancel.
   AdbcStatusCode RequestCancel(struct AdbcError* error);
   void SetConnection(std::shared_ptr<PostgresConnection> connection) {

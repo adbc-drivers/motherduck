@@ -4984,7 +4984,10 @@ TEST_F(PostgresStatementTest, CancelLeadingStatement) {
   ASSERT_EQ(ArrowArrayViewGetIntUnsafe(next.array_view->children[0], 0), 1);
 }
 
-TEST_F(PostgresStatementTest, EarlyCloseCommitsEarlierStatement) {
+// ADBC 1.1: releasing a stream before it is fully read is equivalent to
+// AdbcStatementCancel. A script whose last result is still streaming is
+// cancelled, and the transaction the driver opened for it is rolled back.
+TEST_F(PostgresStatementTest, EarlyCloseRollsBackScript) {
   ASSERT_THAT(AdbcStatementNew(&connection, &statement, &error), IsOkStatus(&error));
   for (const char* query : {"DROP TABLE IF EXISTS test_stream_early_close",
                             "CREATE TABLE test_stream_early_close (ints INT)"}) {
@@ -4994,69 +4997,250 @@ TEST_F(PostgresStatementTest, EarlyCloseCommitsEarlierStatement) {
   }
   const char* uri = std::getenv("ADBC_POSTGRESQL_TEST_URI");
   const bool motherduck = uri != nullptr && std::strstr(uri, "motherduck.com") != nullptr;
+  // Large enough that the server is still sending when the stream is released.
   ASSERT_THAT(AdbcStatementSetSqlQuery(
                   &statement,
                   motherduck ? "INSERT INTO test_stream_early_close VALUES (1); "
-                               "SELECT i FROM range(3000) t(i)"
+                               "SELECT i FROM range(100000000) t(i)"
                              : "INSERT INTO test_stream_early_close VALUES (1); "
+                               "SELECT g FROM generate_series(1, 100000000) t(g)",
+                  &error),
+              IsOkStatus(&error));
+  {
+    adbc_validation::StreamReader reader;
+    ASSERT_THAT(
+        AdbcStatementExecuteQuery(&statement, &reader.stream.value, nullptr, &error),
+        IsOkStatus(&error));
+    ASSERT_NO_FATAL_FAILURE(reader.GetSchema());
+    ASSERT_NO_FATAL_FAILURE(reader.Next());
+  }
+
+  // The connection is usable again, and no transaction is left open.
+  ASSERT_EQ("idle", adbc_validation::ConnectionGetOption(
+                        &connection, "adbc.postgresql.transaction_status", &error));
+  ASSERT_THAT(AdbcStatementSetSqlQuery(
+                  &statement, "SELECT COUNT(*) FROM test_stream_early_close", &error),
+              IsOkStatus(&error));
+  adbc_validation::StreamReader count;
+  ASSERT_THAT(AdbcStatementExecuteQuery(&statement, &count.stream.value, nullptr, &error),
+              IsOkStatus(&error));
+  ASSERT_NO_FATAL_FAILURE(count.GetSchema());
+  ASSERT_NO_FATAL_FAILURE(count.Next());
+  ASSERT_EQ(ArrowArrayViewGetIntUnsafe(count.array_view->children[0], 0), 0);
+}
+
+// With autocommit off, releasing a stream early cancels the statement inside
+// the caller's transaction, as AdbcStatementCancel would. The transaction's
+// earlier work cannot be committed, and a rollback makes the connection usable.
+TEST_F(PostgresStatementTest, EarlyCloseCancelsInCallerTransaction) {
+  const char* uri = std::getenv("ADBC_POSTGRESQL_TEST_URI");
+  const bool motherduck = uri != nullptr && std::strstr(uri, "motherduck.com") != nullptr;
+  ASSERT_THAT(AdbcStatementNew(&connection, &statement, &error), IsOkStatus(&error));
+  for (const char* query : {"DROP TABLE IF EXISTS test_stream_early_close_txn",
+                            "CREATE TABLE test_stream_early_close_txn (ints INT)"}) {
+    ASSERT_THAT(AdbcStatementSetSqlQuery(&statement, query, &error), IsOkStatus(&error));
+    ASSERT_THAT(AdbcStatementExecuteQuery(&statement, nullptr, nullptr, &error),
+                IsOkStatus(&error));
+  }
+  ASSERT_THAT(AdbcConnectionSetOption(&connection, ADBC_CONNECTION_OPTION_AUTOCOMMIT,
+                                      ADBC_OPTION_VALUE_DISABLED, &error),
+              IsOkStatus(&error));
+  ASSERT_THAT(
+      AdbcStatementSetSqlQuery(
+          &statement, "INSERT INTO test_stream_early_close_txn VALUES (1)", &error),
+      IsOkStatus(&error));
+  ASSERT_THAT(AdbcStatementExecuteQuery(&statement, nullptr, nullptr, &error),
+              IsOkStatus(&error));
+
+  // Large enough that the server is still sending when the stream is released.
+  ASSERT_THAT(AdbcStatementSetSqlQuery(
+                  &statement,
+                  motherduck ? "SELECT i FROM range(100000000) t(i)"
+                             : "SELECT g FROM generate_series(1, 100000000) t(g)",
+                  &error),
+              IsOkStatus(&error));
+  {
+    adbc_validation::StreamReader reader;
+    ASSERT_THAT(
+        AdbcStatementExecuteQuery(&statement, &reader.stream.value, nullptr, &error),
+        IsOkStatus(&error));
+    ASSERT_NO_FATAL_FAILURE(reader.GetSchema());
+    ASSERT_NO_FATAL_FAILURE(reader.Next());
+  }
+
+  // The cancel aborted the transaction. MotherDuck still reports it as open,
+  // so the driver, not the server, refuses another statement in it.
+  ASSERT_THAT(AdbcStatementSetSqlQuery(&statement, "SELECT 1", &error),
+              IsOkStatus(&error));
+  ASSERT_THAT(AdbcStatementExecuteQuery(&statement, nullptr, nullptr, &error),
+              IsStatus(ADBC_STATUS_INVALID_STATE, &error));
+  ASSERT_THAT(error.message, ::testing::HasSubstr("cancel"));
+  if (error.release != nullptr) error.release(&error);
+  error = ADBC_ERROR_INIT;
+
+  // Nor can it be committed.
+  ASSERT_THAT(AdbcConnectionCommit(&connection, &error),
+              IsStatus(ADBC_STATUS_INVALID_STATE, &error));
+  ASSERT_THAT(error.message, ::testing::HasSubstr("cancel"));
+  if (error.release != nullptr) error.release(&error);
+  error = ADBC_ERROR_INIT;
+  ASSERT_THAT(AdbcConnectionRollback(&connection, &error), IsOkStatus(&error));
+
+  // The rollback ends the aborted transaction; the next one commits.
+  ASSERT_THAT(
+      AdbcStatementSetSqlQuery(
+          &statement, "INSERT INTO test_stream_early_close_txn VALUES (2)", &error),
+      IsOkStatus(&error));
+  ASSERT_THAT(AdbcStatementExecuteQuery(&statement, nullptr, nullptr, &error),
+              IsOkStatus(&error));
+  ASSERT_THAT(AdbcConnectionCommit(&connection, &error), IsOkStatus(&error));
+  ASSERT_THAT(AdbcStatementSetSqlQuery(
+                  &statement, "SELECT COUNT(*) FROM test_stream_early_close_txn", &error),
+              IsOkStatus(&error));
+  adbc_validation::StreamReader count;
+  ASSERT_THAT(AdbcStatementExecuteQuery(&statement, &count.stream.value, nullptr, &error),
+              IsOkStatus(&error));
+  ASSERT_NO_FATAL_FAILURE(count.GetSchema());
+  ASSERT_NO_FATAL_FAILURE(count.Next());
+  // Only the second transaction's row.
+  ASSERT_EQ(ArrowArrayViewGetIntUnsafe(count.array_view->children[0], 0), 1);
+}
+
+// A script whose stream is read to the end sends no cancel when released, so
+// the transaction the driver opened for it commits.
+TEST_F(PostgresStatementTest, ReadToEndCommitsScript) {
+  const char* uri = std::getenv("ADBC_POSTGRESQL_TEST_URI");
+  const bool motherduck = uri != nullptr && std::strstr(uri, "motherduck.com") != nullptr;
+  ASSERT_THAT(AdbcStatementNew(&connection, &statement, &error), IsOkStatus(&error));
+  for (const char* query : {"DROP TABLE IF EXISTS test_stream_read_to_end",
+                            "CREATE TABLE test_stream_read_to_end (ints INT)"}) {
+    ASSERT_THAT(AdbcStatementSetSqlQuery(&statement, query, &error), IsOkStatus(&error));
+    ASSERT_THAT(AdbcStatementExecuteQuery(&statement, nullptr, nullptr, &error),
+                IsOkStatus(&error));
+  }
+  ASSERT_THAT(AdbcStatementSetSqlQuery(
+                  &statement,
+                  motherduck ? "INSERT INTO test_stream_read_to_end VALUES (1); "
+                               "SELECT i FROM range(3000) t(i)"
+                             : "INSERT INTO test_stream_read_to_end VALUES (1); "
                                "SELECT g FROM generate_series(1, 3000) t(g)",
                   &error),
               IsOkStatus(&error));
   {
-    adbc_validation::StreamReader unread;
+    adbc_validation::StreamReader reader;
     ASSERT_THAT(
-        AdbcStatementExecuteQuery(&statement, &unread.stream.value, nullptr, &error),
+        AdbcStatementExecuteQuery(&statement, &reader.stream.value, nullptr, &error),
         IsOkStatus(&error));
+    ASSERT_NO_FATAL_FAILURE(reader.GetSchema());
+    int64_t rows = 0;
+    do {
+      ASSERT_NO_FATAL_FAILURE(reader.Next());
+      if (reader.array->release != nullptr) rows += reader.array->length;
+    } while (reader.array->release != nullptr);
+    ASSERT_EQ(rows, 3000);
   }
 
-  adbc_validation::Handle<struct AdbcConnection> other;
-  adbc_validation::Handle<struct AdbcStatement> other_statement;
-  ASSERT_THAT(AdbcConnectionNew(&other.value, &error), IsOkStatus(&error));
-  ASSERT_THAT(AdbcConnectionInit(&other.value, &database, &error), IsOkStatus(&error));
-  ASSERT_THAT(AdbcStatementNew(&other.value, &other_statement.value, &error),
+  ASSERT_EQ("idle", adbc_validation::ConnectionGetOption(
+                        &connection, "adbc.postgresql.transaction_status", &error));
+  ASSERT_THAT(AdbcStatementSetSqlQuery(
+                  &statement, "SELECT COUNT(*) FROM test_stream_read_to_end", &error),
               IsOkStatus(&error));
-  ASSERT_THAT(
-      AdbcStatementSetSqlQuery(&other_statement.value,
-                               "SELECT COUNT(*) FROM test_stream_early_close", &error),
-      IsOkStatus(&error));
   adbc_validation::StreamReader count;
-  ASSERT_THAT(AdbcStatementExecuteQuery(&other_statement.value, &count.stream.value,
-                                        nullptr, &error),
+  ASSERT_THAT(AdbcStatementExecuteQuery(&statement, &count.stream.value, nullptr, &error),
               IsOkStatus(&error));
   ASSERT_NO_FATAL_FAILURE(count.GetSchema());
   ASSERT_NO_FATAL_FAILURE(count.Next());
   ASSERT_EQ(ArrowArrayViewGetIntUnsafe(count.array_view->children[0], 0), 1);
 }
 
-TEST_F(PostgresStatementTest, EarlyCloseLeavesCallerTransactionOpen) {
-  const char* uri = std::getenv("ADBC_POSTGRESQL_TEST_URI");
-  const bool motherduck = uri != nullptr && std::strstr(uri, "motherduck.com") != nullptr;
+// Enabling autocommit commits the open transaction with Commit's checks: an
+// aborted one fails instead of being reported as committed.
+TEST_F(PostgresStatementTest, EnablingAutocommitOnAbortedTransactionFails) {
+  ASSERT_THAT(AdbcStatementNew(&connection, &statement, &error), IsOkStatus(&error));
+  for (const char* query : {"DROP TABLE IF EXISTS test_autocommit_aborted",
+                            "CREATE TABLE test_autocommit_aborted (ints INT)"}) {
+    ASSERT_THAT(AdbcStatementSetSqlQuery(&statement, query, &error), IsOkStatus(&error));
+    ASSERT_THAT(AdbcStatementExecuteQuery(&statement, nullptr, nullptr, &error),
+                IsOkStatus(&error));
+  }
   ASSERT_THAT(AdbcConnectionSetOption(&connection, ADBC_CONNECTION_OPTION_AUTOCOMMIT,
                                       ADBC_OPTION_VALUE_DISABLED, &error),
               IsOkStatus(&error));
-  ASSERT_THAT(AdbcStatementNew(&connection, &statement, &error), IsOkStatus(&error));
-  ASSERT_THAT(AdbcStatementSetSqlQuery(
-                  &statement, motherduck ? "SELECT sleep_ms(2000)" : "SELECT pg_sleep(2)",
-                  &error),
-              IsOkStatus(&error));
-  {
-    adbc_validation::StreamReader unread;
-    ASSERT_THAT(
-        AdbcStatementExecuteQuery(&statement, &unread.stream.value, nullptr, &error),
-        IsOkStatus(&error));
+  for (const char* query : {"INSERT INTO test_autocommit_aborted VALUES (1)",
+                            "SELECT * FROM test_autocommit_missing_table"}) {
+    ASSERT_THAT(AdbcStatementSetSqlQuery(&statement, query, &error), IsOkStatus(&error));
+    AdbcStatementExecuteQuery(&statement, nullptr, nullptr, &error);
+    if (error.release != nullptr) error.release(&error);
+    error = ADBC_ERROR_INIT;
   }
 
-  ASSERT_EQ("intrans", adbc_validation::ConnectionGetOption(
-                           &connection, "adbc.postgresql.transaction_status", &error));
-  ASSERT_THAT(AdbcStatementSetSqlQuery(&statement, "SELECT 1", &error),
+  ASSERT_THAT(AdbcConnectionSetOption(&connection, ADBC_CONNECTION_OPTION_AUTOCOMMIT,
+                                      ADBC_OPTION_VALUE_ENABLED, &error),
+              IsStatus(ADBC_STATUS_INVALID_STATE, &error));
+  if (error.release != nullptr) error.release(&error);
+  error = ADBC_ERROR_INIT;
+  ASSERT_THAT(AdbcConnectionRollback(&connection, &error), IsOkStatus(&error));
+  ASSERT_THAT(AdbcConnectionSetOption(&connection, ADBC_CONNECTION_OPTION_AUTOCOMMIT,
+                                      ADBC_OPTION_VALUE_ENABLED, &error),
+              IsOkStatus(&error));
+  ASSERT_THAT(AdbcStatementSetSqlQuery(
+                  &statement, "SELECT COUNT(*) FROM test_autocommit_aborted", &error),
+              IsOkStatus(&error));
+  adbc_validation::StreamReader count;
+  ASSERT_THAT(AdbcStatementExecuteQuery(&statement, &count.stream.value, nullptr, &error),
+              IsOkStatus(&error));
+  ASSERT_NO_FATAL_FAILURE(count.GetSchema());
+  ASSERT_NO_FATAL_FAILURE(count.Next());
+  ASSERT_EQ(ArrowArrayViewGetIntUnsafe(count.array_view->children[0], 0), 0);
+}
+
+// Another call on the connection is not a release of the stream: it takes
+// the connection back without cancelling inside the caller's transaction, so
+// the transaction's work can still be committed.
+TEST_F(PostgresStatementTest, CommitWithOpenStreamKeepsTransaction) {
+  const char* uri = std::getenv("ADBC_POSTGRESQL_TEST_URI");
+  const bool motherduck = uri != nullptr && std::strstr(uri, "motherduck.com") != nullptr;
+  ASSERT_THAT(AdbcStatementNew(&connection, &statement, &error), IsOkStatus(&error));
+  for (const char* query : {"DROP TABLE IF EXISTS test_stream_open_commit",
+                            "CREATE TABLE test_stream_open_commit (ints INT)"}) {
+    ASSERT_THAT(AdbcStatementSetSqlQuery(&statement, query, &error), IsOkStatus(&error));
+    ASSERT_THAT(AdbcStatementExecuteQuery(&statement, nullptr, nullptr, &error),
+                IsOkStatus(&error));
+  }
+  ASSERT_THAT(AdbcConnectionSetOption(&connection, ADBC_CONNECTION_OPTION_AUTOCOMMIT,
+                                      ADBC_OPTION_VALUE_DISABLED, &error),
+              IsOkStatus(&error));
+  ASSERT_THAT(AdbcStatementSetSqlQuery(
+                  &statement, "INSERT INTO test_stream_open_commit VALUES (1)", &error),
+              IsOkStatus(&error));
+  ASSERT_THAT(AdbcStatementExecuteQuery(&statement, nullptr, nullptr, &error),
+              IsOkStatus(&error));
+
+  adbc_validation::Handle<struct AdbcStatement> streaming;
+  ASSERT_THAT(AdbcStatementNew(&connection, &streaming.value, &error),
+              IsOkStatus(&error));
+  ASSERT_THAT(AdbcStatementSetSqlQuery(&streaming.value,
+                                       motherduck ? "SELECT i FROM range(10000000) t(i)"
+                                                  : "SELECT generate_series(1, 10000000)",
+                                       &error),
               IsOkStatus(&error));
   adbc_validation::StreamReader reader;
   ASSERT_THAT(
-      AdbcStatementExecuteQuery(&statement, &reader.stream.value, nullptr, &error),
+      AdbcStatementExecuteQuery(&streaming.value, &reader.stream.value, nullptr, &error),
       IsOkStatus(&error));
   ASSERT_NO_FATAL_FAILURE(reader.GetSchema());
   ASSERT_NO_FATAL_FAILURE(reader.Next());
-  ASSERT_EQ(ArrowArrayViewGetIntUnsafe(reader.array_view->children[0], 0), 1);
+
+  ASSERT_THAT(AdbcConnectionCommit(&connection, &error), IsOkStatus(&error));
+  ASSERT_THAT(AdbcStatementSetSqlQuery(
+                  &statement, "SELECT COUNT(*) FROM test_stream_open_commit", &error),
+              IsOkStatus(&error));
+  adbc_validation::StreamReader count;
+  ASSERT_THAT(AdbcStatementExecuteQuery(&statement, &count.stream.value, nullptr, &error),
+              IsOkStatus(&error));
+  ASSERT_NO_FATAL_FAILURE(count.GetSchema());
+  ASSERT_NO_FATAL_FAILURE(count.Next());
+  ASSERT_EQ(ArrowArrayViewGetIntUnsafe(count.array_view->children[0], 0), 1);
 }
 
 TEST_F(PostgresStatementTest, ScriptCopyFailsFast) {
