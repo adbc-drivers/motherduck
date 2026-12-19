@@ -45,8 +45,7 @@ class Cursor {
     return true;
   }
 
-  // Take the next len bytes as a value of their own. len < 0 is NULL and takes
-  // nothing.
+  // len < 0 is a NULL value and takes no bytes.
   bool Take(int32_t len, Cursor* out) {
     if (len < 0) {
       *out = Cursor(nullptr, -1);
@@ -151,8 +150,7 @@ struct AnonymousRecordInference::Node {
         return false;
       }
       n_items *= size;
-      // Each element takes at least its 4-byte length, so a count larger than
-      // any value could hold is malformed.
+      // Keeps the product from overflowing. No value holds that many elements.
       if (n_items > INT32_MAX) return false;
     }
 

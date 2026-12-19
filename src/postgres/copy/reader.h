@@ -757,7 +757,6 @@ class PostgresCopyRecordFieldReader : public PostgresCopyFieldReader {
       return EINVAL;
     }
 
-    // Set the validity bit too: a record after a NULL one must read as valid.
     return AppendValid(array);
   }
 
