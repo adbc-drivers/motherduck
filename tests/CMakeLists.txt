@@ -95,6 +95,8 @@ target_link_libraries(motherduck_copy_test
 add_test(NAME copy_unit COMMAND motherduck_copy_test)
 
 if(MOTHERDUCK_TEST_POSTGRESQL)
+  # The suite makes hundreds of round trips to MotherDuck and has taken over
+  # 550 s on CI runners, so leave it well past that.
   add_test(NAME postgresql_integration
            COMMAND motherduck_postgresql_test
                    --gtest_filter=-${MOTHERDUCK_SKIPPED_UPSTREAM_TESTS})
@@ -104,7 +106,7 @@ if(MOTHERDUCK_TEST_POSTGRESQL)
                                   RUN_SERIAL
                                   TRUE
                                   TIMEOUT
-                                  600)
+                                  1200)
 endif()
 
 if(WIN32)
