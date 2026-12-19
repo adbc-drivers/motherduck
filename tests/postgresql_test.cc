@@ -5068,8 +5068,17 @@ TEST_F(PostgresStatementTest, EarlyCloseCancelsInCallerTransaction) {
     ASSERT_NO_FATAL_FAILURE(reader.Next());
   }
 
-  // The cancel aborted the transaction, so it cannot be committed. MotherDuck
-  // still reports it as open, so the driver, not the server, refuses.
+  // The cancel aborted the transaction. MotherDuck still reports it as open,
+  // so the driver, not the server, refuses another statement in it.
+  ASSERT_THAT(AdbcStatementSetSqlQuery(&statement, "SELECT 1", &error),
+              IsOkStatus(&error));
+  ASSERT_THAT(AdbcStatementExecuteQuery(&statement, nullptr, nullptr, &error),
+              IsStatus(ADBC_STATUS_INVALID_STATE, &error));
+  ASSERT_THAT(error.message, ::testing::HasSubstr("cancel"));
+  if (error.release != nullptr) error.release(&error);
+  error = ADBC_ERROR_INIT;
+
+  // Nor can it be committed.
   ASSERT_THAT(AdbcConnectionCommit(&connection, &error),
               IsStatus(ADBC_STATUS_INVALID_STATE, &error));
   ASSERT_THAT(error.message, ::testing::HasSubstr("cancel"));

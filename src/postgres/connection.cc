@@ -569,6 +569,15 @@ AdbcStatusCode PostgresConnection::EnsureTransaction(struct AdbcError* error) {
   }
   auto txstatus = PQtransactionStatus(conn_);
   if (txstatus == PQTRANS_INTRANS) {
+    if (cancelled_txn_) {
+      // MotherDuck still reports the cancelled transaction as open, and fails
+      // some later statement in it instead. Refuse them all, as Commit does.
+      InternalAdbcSetError(error, "%s",
+                           "[libpq] cannot run a statement: the transaction was "
+                           "aborted by a cancel (a result stream released before it "
+                           "was fully read cancels its query); roll it back");
+      return ADBC_STATUS_INVALID_STATE;
+    }
     return ADBC_STATUS_OK;
   } else if (txstatus == PQTRANS_INERROR) {
     InternalAdbcSetError(error,
