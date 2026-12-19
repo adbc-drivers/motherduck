@@ -118,6 +118,9 @@ class PqResultArrayReader : public std::enable_shared_from_this<PqResultArrayRea
   // Set when this reader issued BEGIN so a multi-statement query stays one
   // transaction. Cleared once that transaction is committed or rolled back.
   bool own_txn_ = false;
+  // Set when the query started inside a transaction this reader didn't open,
+  // such as one the caller opened with BEGIN as SQL.
+  bool joined_txn_ = false;
   // A client-side read error. Close rolls the owned script back.
   bool script_failed_ = false;
   AdbcStatusCode status_ = ADBC_STATUS_OK;
@@ -138,6 +141,7 @@ class PqResultArrayReader : public std::enable_shared_from_this<PqResultArrayRea
         closed_(other->closed_),
         cancel_requested_(other->cancel_requested_.load()),
         own_txn_(other->own_txn_),
+        joined_txn_(other->joined_txn_),
         script_failed_(other->script_failed_),
         status_(other->status_) {
     other->cancel_requested_.store(false);
