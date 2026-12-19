@@ -103,6 +103,9 @@ class PostgresConnection {
   AdbcStatusCode FinishActiveReader(struct AdbcError* error);
   // The reader that opened a transaction could not commit or roll it back.
   void NoteAbandonedTransaction() { abandoned_txn_ = true; }
+  // A reader sent a cancel inside the caller's transaction, which aborts it.
+  // MotherDuck still reports the transaction as open, so Commit checks this.
+  void NoteCancelledTransaction() { cancelled_txn_ = true; }
   bool disconnected() const { return disconnected_.load(); }
   const std::shared_ptr<PostgresTypeResolver>& type_resolver() const {
     return type_resolver_;
@@ -129,6 +132,10 @@ class PostgresConnection {
 
   AdbcStatusCode EnsureTransaction(struct AdbcError* error);
   AdbcStatusCode RollbackAbandonedTransaction(struct AdbcError* error);
+  // COMMIT the open transaction, failing with INVALID_STATE rather than
+  // reporting success if it was aborted. for_autocommit words the errors for
+  // enabling autocommit rather than Commit.
+  AdbcStatusCode CommitOpenTransaction(bool for_autocommit, struct AdbcError* error);
 
   std::shared_ptr<PostgresDatabase> database_;
   std::shared_ptr<PostgresTypeResolver> type_resolver_;
@@ -141,6 +148,8 @@ class PostgresConnection {
   std::atomic<bool> disconnected_{false};
   // A reader gave up a transaction it could not commit or roll back.
   bool abandoned_txn_ = false;
+  // A cancel reached the caller's transaction. Cleared when it ends.
+  bool cancelled_txn_ = false;
   bool autocommit_;
   bool use_copy_;
   std::vector<std::pair<std::string, std::string>> post_init_options_;

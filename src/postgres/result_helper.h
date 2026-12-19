@@ -170,10 +170,10 @@ class PqResultHelper {
     stop_if_blocked_ = cancel_if_blocked;
     return AbandonStream();
   }
-  // Whether a cancel stopped the query: the server answered it with
-  // query_canceled. A cancel that reached a query the server had already
-  // finished does not count.
-  bool query_cancelled() const { return query_cancelled_; }
+  // Whether a cancel was sent because the server was still sending. Postgres
+  // ignores one that arrives after the query finished, but MotherDuck still
+  // aborts the open transaction, so callers treat it as having taken effect.
+  bool cancel_sent() const { return cancel_sent_; }
   // Free result memory without talking to the server. Used after PQfinish.
   void DiscardLocal();
   Status ExecuteCopy();
@@ -251,7 +251,6 @@ class PqResultHelper {
   std::string query_;
   bool streaming_ = false;
   bool cancel_sent_ = false;
-  bool query_cancelled_ = false;
   // Set for a cleanup that may cancel a blocked read. Taking the connection
   // back for another command leaves this false for an owned transaction, so
   // the server can finish the script and commit.

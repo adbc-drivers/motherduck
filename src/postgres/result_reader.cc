@@ -55,10 +55,16 @@ Status PqResultArrayReader::Close(bool stream_released) {
   // transaction to preserve, and lets an owned script finish and commit.
   const bool cancel_if_blocked =
       stream_released || user_cancel || (autocommit_ && !own_txn_);
+  const bool caller_txn = !own_txn_ && !autocommit_;
   const bool failed = helper_.Finish(cancel_if_blocked) || script_failed_;
-  // Roll back only if the cancel stopped the query. A script the server had
-  // already finished when the cancel arrived still commits.
-  const bool cancelled = user_cancel || helper_.query_cancelled();
+  // A cancel aborts the transaction it reaches. On MotherDuck it does so even
+  // when the query had already finished, and the server keeps reporting the
+  // transaction as open, so a sent cancel always counts. Reading the stream to
+  // the end sends none, and the script commits.
+  const bool cancelled = user_cancel || helper_.cancel_sent();
+  if (helper_.cancel_sent() && caller_txn && connection_ != nullptr) {
+    connection_->NoteCancelledTransaction();
+  }
   Status ended = EndOwnedTransaction(!(failed || cancelled));
   // Both COMMIT and ROLLBACK failed. The connection rolls this back before
   // the next command, since this reader is about to be destroyed.
