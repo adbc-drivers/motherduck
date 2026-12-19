@@ -594,7 +594,8 @@ class PostgresCopyArrayFieldReader : public PostgresCopyFieldReader {
     // (e.g. testing) since the OID can be specific to each database. The
     // anonymous record OID is fixed, and its fields were inferred from earlier
     // values, so check that one.
-    if (pg_type_.child(0).oid() == kAnonymousRecordOid &&
+    // pg_type_ may have no children (int2vector), so ask the element reader.
+    if (child_->InputType().oid() == kAnonymousRecordOid &&
         element_type_oid != kAnonymousRecordOid) {
       ArrowErrorSet(error,
                     "Expected array of anonymous records but got element type OID %lu",
@@ -715,14 +716,14 @@ class PostgresCopyRecordFieldReader : public PostgresCopyFieldReader {
     for (int32_t i = 0; i < n_fields; i++) {
       uint32_t child_oid;
       NANOARROW_RETURN_NOT_OK(ReadChecked<uint32_t>(data, &child_oid, error));
-      if (anonymous && child_oid != pg_type_.child(i).oid()) {
+      if (anonymous && child_oid != children_[i]->InputType().oid()) {
         ArrowErrorSet(error,
                       "Anonymous record field f%d has type OID %lu but earlier values "
                       "had type OID %lu",
                       static_cast<int>(i + 1),
                       static_cast<unsigned long>(child_oid),  // NOLINT(runtime/int)
                       static_cast<unsigned long>(             // NOLINT(runtime/int)
-                          pg_type_.child(i).oid()));
+                          children_[i]->InputType().oid()));
         return EINVAL;
       }
 
