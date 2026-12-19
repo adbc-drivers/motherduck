@@ -591,7 +591,17 @@ class PostgresCopyArrayFieldReader : public PostgresCopyFieldReader {
     NANOARROW_RETURN_NOT_OK(ReadChecked<uint32_t>(data, &element_type_oid, error));
 
     // We could validate the OID here, but this is a poor fit for all cases
-    // (e.g. testing) since the OID can be specific to each database
+    // (e.g. testing) since the OID can be specific to each database. The
+    // anonymous record OID is fixed, and its fields were inferred from earlier
+    // values, so check that one.
+    // pg_type_ may have no children (int2vector), so ask the element reader.
+    if (child_->InputType().oid() == kAnonymousRecordOid &&
+        element_type_oid != kAnonymousRecordOid) {
+      ArrowErrorSet(error,
+                    "Expected array of anonymous records but got element type OID %lu",
+                    static_cast<unsigned long>(element_type_oid));  // NOLINT(runtime/int)
+      return EINVAL;
+    }
 
     if (n_dim < 0) {
       ArrowErrorSet(error, "Expected array n_dim > 0 but got %d",
@@ -686,6 +696,16 @@ class PostgresCopyRecordFieldReader : public PostgresCopyFieldReader {
 
     int32_t n_fields;
     NANOARROW_RETURN_NOT_OK(ReadChecked<int32_t>(data, &n_fields, error));
+    // An anonymous record's fields were inferred from earlier values, so a later
+    // value can disagree with them. Fail rather than misread its bytes.
+    const bool anonymous = pg_type_.oid() == kAnonymousRecordOid;
+    if (anonymous && n_fields != array->n_children) {
+      ArrowErrorSet(error,
+                    "Anonymous record value has %d fields but earlier values had %ld",
+                    static_cast<int>(n_fields),
+                    static_cast<long>(array->n_children));  // NOLINT(runtime/int)
+      return EINVAL;
+    }
     if (n_fields != array->n_children) {
       ArrowErrorSet(error, "Expected nested record type to have %ld fields but got %d",
                     static_cast<long>(array->n_children),  // NOLINT(runtime/int)
@@ -696,6 +716,16 @@ class PostgresCopyRecordFieldReader : public PostgresCopyFieldReader {
     for (int32_t i = 0; i < n_fields; i++) {
       uint32_t child_oid;
       NANOARROW_RETURN_NOT_OK(ReadChecked<uint32_t>(data, &child_oid, error));
+      if (anonymous && child_oid != children_[i]->InputType().oid()) {
+        ArrowErrorSet(error,
+                      "Anonymous record field f%d has type OID %lu but earlier values "
+                      "had type OID %lu",
+                      static_cast<int>(i + 1),
+                      static_cast<unsigned long>(child_oid),  // NOLINT(runtime/int)
+                      static_cast<unsigned long>(             // NOLINT(runtime/int)
+                          children_[i]->InputType().oid()));
+        return EINVAL;
+      }
 
       int32_t child_field_size_bytes;
       NANOARROW_RETURN_NOT_OK(ReadChecked<int32_t>(data, &child_field_size_bytes, error));
@@ -727,8 +757,7 @@ class PostgresCopyRecordFieldReader : public PostgresCopyFieldReader {
       return EINVAL;
     }
 
-    array->length++;
-    return NANOARROW_OK;
+    return AppendValid(array);
   }
 
  private:

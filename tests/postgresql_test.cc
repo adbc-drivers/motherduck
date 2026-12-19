@@ -64,6 +64,8 @@
 #include "common/utils.h"
 #include "motherduck_database.h"
 #include "motherduck_test_util.h"
+#include "result_reader.h"
+#include "type_resolver_init.h"
 #include "validation/adbc_validation.h"
 #include "validation/adbc_validation_util.h"
 
@@ -2728,6 +2730,173 @@ TEST_F(PostgresStatementTest, MotherDuckTypesResolve) {
   ArrowStringView ls_view = ArrowArrayViewGetStringUnsafe(ls_values, 0);
   EXPECT_EQ(std::string_view(ls_view.data, static_cast<size_t>(ls_view.size_bytes)),
             "{'a': 1}");
+}
+
+// ROW() values arrive as anonymous records (OID 2249). Their fields are inferred
+// from the rows: NULL records are skipped, and nested records and lists of
+// records become structs.
+TEST_F(PostgresStatementTest, MotherDuckAnonymousRecords) {
+  ASSERT_THAT(AdbcStatementNew(&connection, &statement, &error), IsOkStatus(&error));
+  ASSERT_THAT(AdbcStatementSetSqlQuery(
+                  &statement,
+                  "SELECT CASE WHEN i = 0 THEN NULL "
+                  "ELSE ROW(i, 'x' || i, ROW(i * 2, NULL::VARCHAR)) END AS r, "
+                  "[ROW(i, 'a'), NULL] AS ra FROM range(3) t(i) ORDER BY i",
+                  &error),
+              IsOkStatus(&error));
+
+  adbc_validation::StreamReader reader;
+  ASSERT_THAT(AdbcStatementExecuteQuery(&statement, &reader.stream.value,
+                                        &reader.rows_affected, &error),
+              IsOkStatus(&error));
+  ASSERT_NO_FATAL_FAILURE(reader.GetSchema());
+  char buf[1024];
+  ArrowSchemaToString(&reader.schema.value, buf, sizeof(buf), /*recursive=*/1);
+  EXPECT_STREQ(buf,
+               "struct<r: struct<f1: int64, f2: string, f3: struct<f1: int64, f2: "
+               "string>>, ra: list<item: struct<f1: int64, f2: string>>>");
+
+  ASSERT_NO_FATAL_FAILURE(reader.Next());
+  ASSERT_EQ(reader.array->length, 3);
+  const ArrowArrayView* r = reader.array_view->children[0];
+  EXPECT_TRUE(ArrowArrayViewIsNull(r, 0));
+  for (int64_t row = 1; row < 3; row++) {
+    SCOPED_TRACE(row);
+    EXPECT_FALSE(ArrowArrayViewIsNull(r, row));
+    EXPECT_EQ(ArrowArrayViewGetIntUnsafe(r->children[0], row), row);
+    ArrowStringView text = ArrowArrayViewGetStringUnsafe(r->children[1], row);
+    EXPECT_EQ(std::string(text.data, static_cast<size_t>(text.size_bytes)),
+              "x" + std::to_string(row));
+    const ArrowArrayView* nested = r->children[2];
+    EXPECT_EQ(ArrowArrayViewGetIntUnsafe(nested->children[0], row), row * 2);
+    EXPECT_TRUE(ArrowArrayViewIsNull(nested->children[1], row));
+  }
+
+  const ArrowArrayView* ra = reader.array_view->children[1];
+  EXPECT_EQ(ArrowArrayViewListChildOffset(ra, 3), 6);
+  const ArrowArrayView* items = ra->children[0];
+  EXPECT_FALSE(ArrowArrayViewIsNull(items, 4));
+  EXPECT_TRUE(ArrowArrayViewIsNull(items, 5));
+  EXPECT_EQ(ArrowArrayViewGetIntUnsafe(items->children[0], 4), 2);
+
+  ASSERT_NO_FATAL_FAILURE(reader.Next());
+  EXPECT_EQ(reader.array->release, nullptr);
+}
+
+// A record that is always NULL shows no fields, so it stays opaque. So does
+// ExecuteSchema, which has no rows to infer from.
+TEST_F(PostgresStatementTest, MotherDuckAnonymousRecordsWithoutRows) {
+  const auto expect_opaque = [](const ArrowSchema* field) {
+    EXPECT_STREQ(field->format, "z");
+    ArrowStringView typname = {nullptr, 0};
+    ASSERT_EQ(ArrowMetadataGetValue(field->metadata,
+                                    ArrowCharView("ADBC:postgresql:typname"), &typname),
+              NANOARROW_OK);
+    ASSERT_NE(typname.data, nullptr);
+    EXPECT_EQ(std::string(typname.data, static_cast<size_t>(typname.size_bytes)),
+              "unnamed<oid:2249>");
+  };
+
+  ASSERT_THAT(AdbcStatementNew(&connection, &statement, &error), IsOkStatus(&error));
+  ASSERT_THAT(
+      AdbcStatementSetSqlQuery(
+          &statement, "SELECT CASE WHEN i < 0 THEN ROW(i) END AS r FROM range(2) t(i)",
+          &error),
+      IsOkStatus(&error));
+  {
+    adbc_validation::StreamReader reader;
+    ASSERT_THAT(AdbcStatementExecuteQuery(&statement, &reader.stream.value,
+                                          &reader.rows_affected, &error),
+                IsOkStatus(&error));
+    ASSERT_NO_FATAL_FAILURE(reader.GetSchema());
+    ASSERT_EQ(reader.schema->n_children, 1);
+    expect_opaque(reader.schema->children[0]);
+    ASSERT_NO_FATAL_FAILURE(reader.Next());
+    ASSERT_EQ(reader.array->length, 2);
+    EXPECT_TRUE(ArrowArrayViewIsNull(reader.array_view->children[0], 0));
+  }
+
+  ASSERT_THAT(AdbcStatementSetSqlQuery(&statement, "SELECT ROW(1, 'a') AS r", &error),
+              IsOkStatus(&error));
+  nanoarrow::UniqueSchema schema;
+  ASSERT_THAT(AdbcStatementExecuteSchema(&statement, schema.get(), &error),
+              IsOkStatus(&error));
+  ASSERT_EQ(schema->n_children, 1);
+  expect_opaque(schema->children[0]);
+}
+
+// A reader that streams one row per packet, as libpq 15 and 16 always do.
+class SingleRowResultReader : public adbcpq::PqResultArrayReader {
+ public:
+  using PqResultArrayReader::PqResultArrayReader;
+  void UseSingleRowMode() { helper_.set_single_row_mode(true); }
+};
+
+// Read query in single-row mode. values gets the first field of each record:
+// -1 for NULL, -2 for a value of an opaque column.
+void ReadRecordsSingleRow(const char* query, std::string* schema_text,
+                          std::vector<int64_t>* values) {
+  const char* uri = std::getenv("ADBC_POSTGRESQL_TEST_URI");
+  ASSERT_NE(uri, nullptr) << "Must provide env var ADBC_POSTGRESQL_TEST_URI";
+  struct AdbcError error = ADBC_ERROR_INIT;
+  adbcpq::MotherduckDatabase database;
+  ASSERT_THAT(database.SetOption("uri", uri, &error), IsOkStatus(&error));
+  PGconn* conn = nullptr;
+  ASSERT_THAT(database.Connect(&conn, &error), IsOkStatus(&error));
+  {
+    auto resolver = std::make_shared<adbcpq::PostgresTypeResolver>();
+    ASSERT_TRUE(InternalAdbcInitializeTypeResolver(*resolver).ok());
+    auto reader = std::make_shared<SingleRowResultReader>(conn, resolver, query);
+    reader->UseSingleRowMode();
+    adbc_validation::StreamReader stream;
+    int64_t rows_affected = 0;
+    ASSERT_TRUE(reader->ToArrayStream(&rows_affected, &stream.stream.value).ok());
+    ASSERT_NO_FATAL_FAILURE(stream.GetSchema());
+    char buf[1024];
+    ArrowSchemaToString(&stream.schema.value, buf, sizeof(buf), /*recursive=*/1);
+    *schema_text = buf;
+    const bool is_struct = std::string(stream.schema->children[0]->format) == "+s";
+    while (true) {
+      ASSERT_NO_FATAL_FAILURE(stream.Next());
+      if (stream.array->release == nullptr) break;
+      const ArrowArrayView* r = stream.array_view->children[0];
+      for (int64_t row = 0; row < stream.array->length; row++) {
+        if (ArrowArrayViewIsNull(r, row)) {
+          values->push_back(-1);
+        } else {
+          values->push_back(is_struct ? ArrowArrayViewGetIntUnsafe(r->children[0], row)
+                                      : -2);
+        }
+      }
+    }
+  }
+  ASSERT_THAT(database.Disconnect(&conn, &error), IsOkStatus(&error));
+}
+
+// With one row per packet, inference reads ahead past a NULL first row.
+TEST(PostgresRecordStreamTest, InfersPastNullRowsInSingleRowMode) {
+  std::string schema;
+  std::vector<int64_t> values;
+  ASSERT_NO_FATAL_FAILURE(
+      ReadRecordsSingleRow("SELECT CASE WHEN i < 3 THEN NULL ELSE ROW(i, 'x') END AS r "
+                           "FROM range(6) t(i) ORDER BY i",
+                           &schema, &values));
+  EXPECT_EQ(schema, "struct<r: struct<f1: int64, f2: string>>");
+  EXPECT_EQ(values, (std::vector<int64_t>{-1, -1, -1, 3, 4, 5}));
+}
+
+// Inference stops after 1024 rows; the rows read ahead are still returned.
+TEST(PostgresRecordStreamTest, StopsAfterRowLimitInSingleRowMode) {
+  std::string schema;
+  std::vector<int64_t> values;
+  ASSERT_NO_FATAL_FAILURE(
+      ReadRecordsSingleRow("SELECT CASE WHEN i < 1100 THEN NULL ELSE ROW(i) END AS r "
+                           "FROM range(1200) t(i) ORDER BY i",
+                           &schema, &values));
+  EXPECT_EQ(schema, "struct<r: arrow.opaque{binary}>");
+  ASSERT_EQ(values.size(), 1200u);
+  EXPECT_EQ(values[1099], -1);
+  EXPECT_EQ(values[1100], -2);
 }
 
 // A query that quotes the typing error must still report its own error.

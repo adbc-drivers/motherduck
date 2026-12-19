@@ -235,7 +235,8 @@ Status PqResultHelper::BeginRowStream() {
 
 #ifdef LIBPQ_HAS_CHUNK_MODE
   constexpr int kStreamChunkRows = 1024;
-  const int armed = PQsetChunkedRowsMode(conn_, kStreamChunkRows);
+  const int armed = single_row_mode_ ? PQsetSingleRowMode(conn_)
+                                     : PQsetChunkedRowsMode(conn_, kStreamChunkRows);
 #else
   // libpq 15 and 16 deliver one row per packet. PullBufferedTail still drains
   // every packet that is already buffered, so a finished script can commit.
@@ -286,6 +287,41 @@ void PqResultHelper::PullBufferedTail() {
     }
     streaming_ = false;
     return;
+  }
+}
+
+void PqResultHelper::ReadAhead(const std::function<bool(const PGresult*)>& visit) {
+  for (const PGresult* result : pending_) {
+    if (!IsRowPacket(PQresultStatus(result)) || !visit(result)) return;
+  }
+  while (streaming_) {
+    WaitUntilReady();
+    PGresult* next = PQgetResult(conn_);
+    // A lost connection. NextPacket asks again and reports it.
+    if (next == nullptr) return;
+    const ExecStatusType status = PQresultStatus(next);
+    if (IsRowPacket(status)) {
+      pending_.push_back(next);
+      if (!visit(next)) return;
+      continue;
+    }
+    if (status != PGRES_TUPLES_OK && status != PGRES_COMMAND_OK &&
+        status != PGRES_EMPTY_QUERY) {
+      // An error, a cancel included, has to reach the next read.
+      pending_.push_back(next);
+      return;
+    }
+    // The command is complete. Drop that, as PullBufferedTail does.
+    PQclear(next);
+    PGresult* extra;
+    while ((extra = PQgetResult(conn_)) != nullptr) {
+      if (IsFailure(extra) || IsRowPacket(PQresultStatus(extra))) {
+        pending_.push_back(extra);
+        return;
+      }
+      PQclear(extra);
+    }
+    streaming_ = false;
   }
 }
 
