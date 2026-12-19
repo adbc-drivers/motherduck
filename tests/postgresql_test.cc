@@ -64,6 +64,8 @@
 #include "common/utils.h"
 #include "motherduck_database.h"
 #include "motherduck_test_util.h"
+#include "result_reader.h"
+#include "type_resolver_init.h"
 #include "validation/adbc_validation.h"
 #include "validation/adbc_validation_util.h"
 
@@ -2821,6 +2823,80 @@ TEST_F(PostgresStatementTest, MotherDuckAnonymousRecordsWithoutRows) {
               IsOkStatus(&error));
   ASSERT_EQ(schema->n_children, 1);
   expect_opaque(schema->children[0]);
+}
+
+// A reader that streams one row per packet, as libpq 15 and 16 always do.
+class SingleRowResultReader : public adbcpq::PqResultArrayReader {
+ public:
+  using PqResultArrayReader::PqResultArrayReader;
+  void UseSingleRowMode() { helper_.set_single_row_mode(true); }
+};
+
+// Read query in single-row mode: its schema and the r column's values, as row
+// numbers of valid records (-1 for NULL).
+void ReadRecordsSingleRow(const char* query, std::string* schema_text,
+                          std::vector<int64_t>* values) {
+  const char* uri = std::getenv("ADBC_POSTGRESQL_TEST_URI");
+  ASSERT_NE(uri, nullptr) << "Must provide env var ADBC_POSTGRESQL_TEST_URI";
+  struct AdbcError error = ADBC_ERROR_INIT;
+  adbcpq::MotherduckDatabase database;
+  ASSERT_THAT(database.SetOption("uri", uri, &error), IsOkStatus(&error));
+  PGconn* conn = nullptr;
+  ASSERT_THAT(database.Connect(&conn, &error), IsOkStatus(&error));
+  {
+    auto resolver = std::make_shared<adbcpq::PostgresTypeResolver>();
+    ASSERT_TRUE(InternalAdbcInitializeTypeResolver(*resolver).ok());
+    auto reader = std::make_shared<SingleRowResultReader>(conn, resolver, query);
+    reader->UseSingleRowMode();
+    adbc_validation::StreamReader stream;
+    int64_t rows_affected = 0;
+    ASSERT_TRUE(reader->ToArrayStream(&rows_affected, &stream.stream.value).ok());
+    ASSERT_NO_FATAL_FAILURE(stream.GetSchema());
+    char buf[1024];
+    ArrowSchemaToString(&stream.schema.value, buf, sizeof(buf), /*recursive=*/1);
+    *schema_text = buf;
+    const bool is_struct = std::string(stream.schema->children[0]->format) == "+s";
+    while (true) {
+      ASSERT_NO_FATAL_FAILURE(stream.Next());
+      if (stream.array->release == nullptr) break;
+      const ArrowArrayView* r = stream.array_view->children[0];
+      for (int64_t row = 0; row < stream.array->length; row++) {
+        if (ArrowArrayViewIsNull(r, row)) {
+          values->push_back(-1);
+        } else {
+          values->push_back(is_struct ? ArrowArrayViewGetIntUnsafe(r->children[0], row)
+                                      : -2);
+        }
+      }
+    }
+  }
+  ASSERT_THAT(database.Disconnect(&conn, &error), IsOkStatus(&error));
+}
+
+// With one row per packet, inference reads ahead past a NULL first row.
+TEST(PostgresRecordStreamTest, InfersPastNullRowsInSingleRowMode) {
+  std::string schema;
+  std::vector<int64_t> values;
+  ASSERT_NO_FATAL_FAILURE(
+      ReadRecordsSingleRow("SELECT CASE WHEN i < 3 THEN NULL ELSE ROW(i, 'x') END AS r "
+                           "FROM range(6) t(i) ORDER BY i",
+                           &schema, &values));
+  EXPECT_EQ(schema, "struct<r: struct<f1: int64, f2: string>>");
+  EXPECT_EQ(values, (std::vector<int64_t>{-1, -1, -1, 3, 4, 5}));
+}
+
+// Inference stops after 1024 rows; the rows read ahead are still returned.
+TEST(PostgresRecordStreamTest, StopsAfterRowLimitInSingleRowMode) {
+  std::string schema;
+  std::vector<int64_t> values;
+  ASSERT_NO_FATAL_FAILURE(
+      ReadRecordsSingleRow("SELECT CASE WHEN i < 1100 THEN NULL ELSE ROW(i) END AS r "
+                           "FROM range(1200) t(i) ORDER BY i",
+                           &schema, &values));
+  EXPECT_EQ(schema, "struct<r: arrow.opaque{binary}>");
+  ASSERT_EQ(values.size(), 1200u);
+  EXPECT_EQ(values[1099], -1);
+  EXPECT_EQ(values[1100], -2);
 }
 
 // A query that quotes the typing error must still report its own error.

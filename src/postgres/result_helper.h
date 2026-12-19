@@ -27,6 +27,7 @@
 #include <charconv>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -138,6 +139,7 @@ class PqResultHelper {
     other.pending_.clear();
     streaming_ = other.streaming_;
     other.streaming_ = false;
+    single_row_mode_ = other.single_row_mode_;
   }
 
   ~PqResultHelper();
@@ -155,6 +157,9 @@ class PqResultHelper {
   // Send the query and have libpq return rows as they arrive, instead of
   // buffering the whole result the way Execute() does.
   Status BeginRowStream();
+  // Stream one row per packet, as libpq 15 and 16 always do, even where libpq
+  // can stream chunks. For tests.
+  void set_single_row_mode(bool single_row_mode) { single_row_mode_ = single_row_mode; }
   const std::string& query() const { return query_; }
   void set_query(std::string query) { query_ = std::move(query); }
   // Replace result_ with the next chunk. A finished query leaves no result.
@@ -162,6 +167,12 @@ class PqResultHelper {
   // If the command-complete after this chunk is already buffered, drop it so
   // the caller can commit without waiting for the stream to be read.
   void PullBufferedTail();
+  // Pass the row packets after the current one to visit, in order, until visit
+  // returns false or the rows run out: first the packets already buffered, then
+  // more read from the server, waiting for them. They stay queued for
+  // NextPacket, so visit bounds how much is held in memory. An error or the end
+  // of the stream stops the reading and is left for NextPacket to report.
+  void ReadAhead(const std::function<bool(const PGresult*)>& visit);
   bool streaming() const { return streaming_; }
   void SetCancelFlag(const std::atomic<bool>* flag) { cancel_flag_ = flag; }
   // Discard an open read. cancel_if_blocked stops a read the server has not
@@ -247,6 +258,7 @@ class PqResultHelper {
   PGconn* conn_;
   std::string query_;
   bool streaming_ = false;
+  bool single_row_mode_ = false;
   bool cancel_sent_ = false;
   // Set for a cleanup that may cancel a blocked read. An owned transaction
   // leaves this false so the server can finish the script and commit.
