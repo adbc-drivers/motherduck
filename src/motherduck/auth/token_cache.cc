@@ -741,8 +741,8 @@ Status TokenCache::Login(const fs::path& path, const std::string& rejected,
       PathString(path) + '\n' + options_.client_id + '\n' + options_.api_origin;
   FailedLogin& failure = shared.failures[account];
   // A login that failed during this connection attempt fails it too: of this
-  // process, or of another one this attempt waited for (docs/tla models why the
-  // in-process record alone isn't enough).
+  // process, or of another one this attempt waited for, which would otherwise
+  // open a second browser.
   if (failure.number > attempt.logins) return Status(failure.code, failure.message);
   if (std::optional<LoginFailure> other = ReadLoginFailure(path);
       other && other->client_id == options_.client_id &&
