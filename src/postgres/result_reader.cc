@@ -327,11 +327,10 @@ int64_t RowBytes(PqResultRow row, int columns) {
 }  // namespace
 
 PostgresType PqResultArrayReader::InferAnonymousRecordType(int column) {
-  // Look at the first kInferenceRows rows. helper_ holds the first of them: the
-  // whole result, the first streamed packet, or the first bound execution that
-  // returned rows. A streamed packet can be a single row (libpq 15 and 16), so
-  // read ahead while a type is still unknown. Later rows that disagree with
-  // what these show fail in the record reader.
+  // helper_ holds the whole result, the first streamed packet, or the first
+  // bound execution that returned rows. A streamed packet can be a single row
+  // (libpq 15 and 16), so read ahead while a type is still unknown. Later rows
+  // that disagree with what these show fail in the record reader.
   constexpr int kInferenceRows = 1024;
   AnonymousRecordInference inference(helper_.FieldType(column));
   int seen = 0;

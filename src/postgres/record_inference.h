@@ -30,8 +30,7 @@ namespace adbcpq {
 // field's OID, so the fields can be learned from the values themselves.
 //
 // Feed the column's values to Observe in order, until Complete() or the rows run
-// out, then call Resolve. The result reader feeds it at most the first 1024
-// rows, reading streamed packets ahead to get them.
+// out, then call Resolve.
 //
 // Fields are named f1, f2, ..., as PostgreSQL names them. A field whose type is
 // still unknown at the end (a record that was always NULL, or an array that
@@ -43,7 +42,6 @@ namespace adbcpq {
 // ExecuteSchema) has no rows, so it reports these columns as opaque.
 class AnonymousRecordInference {
  public:
-  // Whether oid is an anonymous record type whose fields need inferring.
   static bool Applies(uint32_t oid);
 
   explicit AnonymousRecordInference(uint32_t oid);
@@ -51,14 +49,14 @@ class AnonymousRecordInference {
   AnonymousRecordInference(AnonymousRecordInference&&) noexcept;
   AnonymousRecordInference& operator=(AnonymousRecordInference&&) noexcept;
 
-  // Learn from one binary value. len < 0 is NULL.
+  // len < 0 is NULL.
   void Observe(const uint8_t* data, int32_t len);
 
-  // Whether every field, at every depth, has a known type. Once true, more
-  // values cannot change the result.
+  // True once more values cannot change the result: every field at every depth
+  // has a known type, or the values disagreed and the column is opaque.
   bool Complete() const;
 
-  // The inferred type. Types that are not records come from resolver.
+  // Types that are not records come from resolver.
   PostgresType Resolve(PostgresTypeResolver& resolver) const;
 
  private:

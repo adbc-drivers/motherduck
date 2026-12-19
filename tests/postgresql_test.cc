@@ -2832,8 +2832,8 @@ class SingleRowResultReader : public adbcpq::PqResultArrayReader {
   void UseSingleRowMode() { helper_.set_single_row_mode(true); }
 };
 
-// Read query in single-row mode: its schema and the r column's values, as row
-// numbers of valid records (-1 for NULL).
+// Read query in single-row mode. values gets the first field of each record:
+// -1 for NULL, -2 for a value of an opaque column.
 void ReadRecordsSingleRow(const char* query, std::string* schema_text,
                           std::vector<int64_t>* values) {
   const char* uri = std::getenv("ADBC_POSTGRESQL_TEST_URI");
