@@ -50,6 +50,12 @@ class JsonObject {
   std::unique_ptr<yyjson_doc, Deleter> doc_;
 };
 
+/// \brief The text of credentials.json.failure: when a login failed (µs since
+///   the epoch), through which Auth0 application, its ADBC status code and
+///   message; nullopt if a string isn't valid UTF-8.
+std::optional<std::string> LoginFailureJson(int64_t at_us, std::string_view client_id,
+                                            int code, std::string_view message);
+
 /// \brief A credentials file's text with motherduck_token set to token, or
 ///   removed if token is nullopt, keeping the file's other members, such as
 ///   other tools' saved profiles.

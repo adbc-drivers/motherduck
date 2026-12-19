@@ -25,6 +25,7 @@
 #include <optional>
 #include <random>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -586,6 +587,37 @@ TEST_F(CredentialsFileTest, PathPerApiHost) {
   EXPECT_EQ(path, dir_.path() / "credentials.local_.._host_8443.json");
 }
 
+TEST_F(CredentialsFileTest, LoginFailureRecord) {
+  EXPECT_EQ(adbcpq::auth::ReadLoginFailure(path_), std::nullopt);
+  const auto at = std::chrono::system_clock::now();
+  ASSERT_TRUE(adbcpq::auth::RecordLoginFailure(
+                  path_, {at, "client", ADBC_STATUS_UNAUTHENTICATED, "denied \"quoted\""})
+                  .ok());
+  std::optional<adbcpq::auth::LoginFailure> read = adbcpq::auth::ReadLoginFailure(path_);
+  ASSERT_TRUE(read.has_value());
+  EXPECT_EQ(Ms(read->at), Ms(at));
+  EXPECT_EQ(read->client_id, "client");
+  EXPECT_EQ(read->code, ADBC_STATUS_UNAUTHENTICATED);
+  EXPECT_EQ(read->message, "denied \"quoted\"");
+#ifndef _WIN32
+  fs::path failure = path_;
+  failure += ".failure";
+  EXPECT_EQ(fs::status(failure).permissions(),
+            fs::perms::owner_read | fs::perms::owner_write);
+#endif
+  adbcpq::auth::RemoveLoginFailure(path_);
+  EXPECT_EQ(adbcpq::auth::ReadLoginFailure(path_), std::nullopt);
+
+  fs::path file = path_;
+  file += ".failure";
+  for (const char* contents :
+       {"", "{}", R"({"at_us":1,"client_id":"c","code":0,"message":"m"})",
+        R"({"at_us":1,"client_id":"c","code":13})", "not json"}) {
+    WriteFile(file, contents);
+    EXPECT_EQ(adbcpq::auth::ReadLoginFailure(path_), std::nullopt) << contents;
+  }
+}
+
 TEST_F(CredentialsFileTest, LoadsFileWithByteOrderMark) {
   WriteFile(path_, "\xEF\xBB\xBF{\"version\":1,\"motherduck_token\":\"bom-token\"}");
   EXPECT_EQ(adbcpq::auth::LoadSavedToken(path_), "bom-token");
@@ -782,6 +814,58 @@ class TokenCacheTest : public LoginTest {
   // The fixture's API is https://api.test, which isn't production's.
   fs::path path_ = dir_.path() / "credentials.api.test.json";
 };
+
+TEST_F(TokenCacheTest, RecordsFailedLoginForOtherProcesses) {
+  http_->Respond(kDeviceCodeUrl, 200, kDeviceCode);
+  http_->Respond(kTokenUrl, 403,
+                 R"({"error":"access_denied","error_description":"User denied"})");
+  TokenCache cache = MakeCache();
+  Credentials credentials;
+  EXPECT_EQ(Code(cache.Get(/*need_host=*/false, &credentials)),
+            ADBC_STATUS_UNAUTHENTICATED);
+  std::optional<adbcpq::auth::LoginFailure> failure =
+      adbcpq::auth::ReadLoginFailure(path_);
+  ASSERT_TRUE(failure.has_value());
+  EXPECT_EQ(failure->code, ADBC_STATUS_UNAUTHENTICATED);
+  EXPECT_EQ(failure->client_id, options_.client_id);
+  EXPECT_THAT(failure->message, HasSubstr("User denied"));
+}
+
+TEST_F(TokenCacheTest, SharesFailedLoginOfAnotherProcess) {
+  // This attempt waited while another process's login failed: it fails with
+  // that error rather than opening the browser again.
+  const TokenCache::Attempt attempt = TokenCache::BeginAttempt();
+  ASSERT_TRUE(adbcpq::auth::RecordLoginFailure(
+                  path_, {attempt.started + 1ms, options_.client_id, ADBC_STATUS_TIMEOUT,
+                          "login timed out in another process"})
+                  .ok());
+  TokenCache cache = MakeCache();
+  Credentials credentials;
+  const Status status = cache.Get(/*need_host=*/false, &credentials, attempt);
+  EXPECT_EQ(Code(status), ADBC_STATUS_TIMEOUT);
+  EXPECT_THAT(status.message(), HasSubstr("another process"));
+  EXPECT_EQ(http_->Count(kDeviceCodeUrl), 0);
+
+  // An attempt that begins after the failure logs in, which removes the record.
+  std::this_thread::sleep_for(5ms);
+  RespondWithLogin();
+  ASSERT_TRUE(cache.Get(/*need_host=*/false, &credentials).ok());
+  EXPECT_EQ(credentials.token, "md-token");
+  EXPECT_EQ(adbcpq::auth::ReadLoginFailure(path_), std::nullopt);
+}
+
+TEST_F(TokenCacheTest, IgnoresFailedLoginOfAnotherClient) {
+  const TokenCache::Attempt attempt = TokenCache::BeginAttempt();
+  ASSERT_TRUE(adbcpq::auth::RecordLoginFailure(
+                  path_, {attempt.started + 1ms, "another-client",
+                          ADBC_STATUS_UNAUTHENTICATED, "Unknown client"})
+                  .ok());
+  RespondWithLogin();
+  TokenCache cache = MakeCache();
+  Credentials credentials;
+  ASSERT_TRUE(cache.Get(/*need_host=*/false, &credentials, attempt).ok());
+  EXPECT_EQ(credentials.token, "md-token");
+}
 
 TEST_F(TokenCacheTest, OtherApiHostLeavesProductionTokenAlone) {
   // A production token another tool saved, which the test API rejects.
@@ -1067,7 +1151,7 @@ TEST_F(TokenCacheTest, FailuresAreKeptPerAccount) {
                  R"({"error":"invalid_client","error_description":"Unknown client"})");
   http_->Respond(kTokenUrl, 200, kIdToken);
   http_->Respond(kLookupUserUrl, 200, kLookupUser);
-  const uint64_t since = TokenCache::LoginsFinished();
+  const TokenCache::Attempt since = TokenCache::BeginAttempt();
   options_.client_id = "wrong-client";
   TokenCache wrong = MakeCache();
   options_.client_id = adbcpq::auth::kDefaultClientId;

@@ -75,6 +75,25 @@ std::optional<int64_t> JsonObject::GetInt(const char* key) const {
   return std::nullopt;
 }
 
+std::optional<std::string> LoginFailureJson(int64_t at_us, std::string_view client_id,
+                                            int code, std::string_view message) {
+  std::unique_ptr<yyjson_mut_doc, decltype(&yyjson_mut_doc_free)> doc(
+      yyjson_mut_doc_new(nullptr), yyjson_mut_doc_free);
+  if (!doc) return std::nullopt;
+  yyjson_mut_val* root = yyjson_mut_obj(doc.get());
+  yyjson_mut_doc_set_root(doc.get(), root);
+  yyjson_mut_obj_add_sint(doc.get(), root, "at_us", at_us);
+  yyjson_mut_obj_add_strncpy(doc.get(), root, "client_id", client_id.data(),
+                             client_id.size());
+  yyjson_mut_obj_add_int(doc.get(), root, "code", code);
+  yyjson_mut_obj_add_strncpy(doc.get(), root, "message", message.data(), message.size());
+  size_t length = 0;
+  std::unique_ptr<char, decltype(&std::free)> text(
+      yyjson_mut_write(doc.get(), YYJSON_WRITE_NOFLAG, &length), std::free);
+  if (!text) return std::nullopt;
+  return std::string(text.get(), length) + "\n";
+}
+
 std::optional<std::string> UpdateCredentialsJson(std::string_view existing,
                                                  std::optional<std::string_view> token) {
   std::unique_ptr<yyjson_mut_doc, decltype(&yyjson_mut_doc_free)> doc(

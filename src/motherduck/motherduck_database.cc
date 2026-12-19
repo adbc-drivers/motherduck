@@ -447,14 +447,15 @@ Status OpenConnection(const LibpqParams& params, PGconn** conn, bool* auth_failu
 // The parameters with browser login's token as the password and, if nothing names
 // a host, the organization's Postgres endpoint as the host.
 Result<LibpqParams> WithBrowserLogin(auth::TokenCache& token_cache,
-                                     const LibpqParams& params, uint64_t logins,
+                                     const LibpqParams& params,
+                                     const auth::TokenCache::Attempt& attempt,
                                      auth::Credentials* credentials) {
   // Without a host, libpq would try a local socket. MotherDuck's endpoints are
   // regional, so use the one of the user's organization.
   const bool need_host = !HasParam(params, "host") && !HasParam(params, "hostaddr") &&
                          !HasParam(params, "service") && GetEnv("PGHOST").empty() &&
                          GetEnv("PGHOSTADDR").empty() && GetEnv("PGSERVICE").empty();
-  UNWRAP_STATUS(token_cache.Get(need_host, credentials, logins));
+  UNWRAP_STATUS(token_cache.Get(need_host, credentials, attempt));
   return AddCredentials(params, *credentials, need_host);
 }
 
@@ -1046,10 +1047,10 @@ AdbcStatusCode MotherduckDatabase::Connect(PGconn** conn, struct AdbcError* erro
   LibpqParams connect_params = params;
   auth::Credentials credentials;
   // A login that fails during this attempt, retry included, fails it.
-  const uint64_t logins = auth::TokenCache::LoginsFinished();
+  const auth::TokenCache::Attempt attempt = auth::TokenCache::BeginAttempt();
   if (browser_login) {
     RAISE_RESULT(error, connect_params,
-                 WithBrowserLogin(*token_cache_, params, logins, &credentials));
+                 WithBrowserLogin(*token_cache_, params, attempt, &credentials));
   }
   bool auth_failure = false;
   Status status = OpenConnection(connect_params, conn, &auth_failure);
@@ -1057,7 +1058,7 @@ AdbcStatusCode MotherduckDatabase::Connect(PGconn** conn, struct AdbcError* erro
       token_cache_->Reject(credentials.token)) {
     // The saved token expired or was revoked: log in again, once.
     RAISE_RESULT(error, connect_params,
-                 WithBrowserLogin(*token_cache_, params, logins, &credentials));
+                 WithBrowserLogin(*token_cache_, params, attempt, &credentials));
     status = OpenConnection(connect_params, conn, &auth_failure);
   }
   RAISE_STATUS(error, status);

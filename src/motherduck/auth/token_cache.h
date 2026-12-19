@@ -53,27 +53,36 @@ struct Credentials {
 /// Thread-safe. Logins are serialized across the process, and across processes
 /// sharing the credentials file, so concurrent connections wait for one login
 /// rather than each starting their own, and share its outcome, including a
-/// failure. After a denied login, the account (credentials file, client ID and
-/// API origin) doesn't open the browser again for a minute.
+/// failure: in other processes too, through credentials.json.failure. After a
+/// denied login, the account (credentials file, client ID and API origin)
+/// doesn't open the browser again for a minute.
 class TokenCache {
  public:
   TokenCache(LoginEnvironment env, LoginOptions options)
       : env_(std::move(env)), options_(std::move(options)) {}
 
-  /// \brief Logins finished in the process; pass it to Get as since.
-  static uint64_t LoginsFinished();
+  /// \brief When a connection attempt began, to tell which logins failed during it.
+  struct Attempt {
+    /// \brief The logins the process had finished.
+    uint64_t logins = 0;
+    /// \brief The wall-clock time, to compare with other processes' logins.
+    std::chrono::system_clock::time_point started;
+  };
+
+  /// \brief An attempt that begins now; pass it to each Get of the attempt.
+  static Attempt BeginAttempt();
 
   /// \brief Credentials to connect with, logging in through the browser unless a
   ///   saved token is usable.
   ///
   /// \param need_host Also look up the organization's Postgres endpoint.
-  /// \param since LoginsFinished() when the connection attempt began. A failed
-  ///   login of the account that finished after that fails this Get too.
-  Status Get(bool need_host, Credentials* credentials, uint64_t since);
+  /// \param attempt The connection attempt. A login of the account that failed
+  ///   during it, in this process or another, fails this Get too.
+  Status Get(bool need_host, Credentials* credentials, const Attempt& attempt);
 
   /// \brief Get, for a connection attempt that begins now.
   Status Get(bool need_host, Credentials* credentials) {
-    return Get(need_host, credentials, LoginsFinished());
+    return Get(need_host, credentials, BeginAttempt());
   }
 
   /// \brief Handle a token the Postgres endpoint rejected.
@@ -94,7 +103,7 @@ class TokenCache {
   Status LockCredentials(const std::filesystem::path& path, const Deadline& deadline,
                          std::unique_ptr<CredentialsLock>* lock) const;
   Status Login(const std::filesystem::path& path, const std::string& rejected,
-               const Deadline& deadline, uint64_t since, bool* fresh);
+               const Deadline& deadline, const Attempt& attempt, bool* fresh);
   void ForgetLocked(const std::filesystem::path& path, const Deadline& deadline);
 
   const LoginEnvironment env_;
@@ -124,6 +133,26 @@ class CredentialsLock {
   // A file descriptor, or a Windows HANDLE.
   intptr_t handle_;
 };
+
+/// \brief A failed login, recorded in credentials.json.failure by the process that
+///   ran it, so that connection attempts in other processes that waited for it
+///   fail with it too, instead of opening the browser again. A successful login
+///   removes it.
+struct LoginFailure {
+  std::chrono::system_clock::time_point at;
+  /// \brief The Auth0 application: only logins through the same one share it.
+  std::string client_id;
+  AdbcStatusCode code = ADBC_STATUS_OK;
+  std::string message;
+};
+
+/// \brief Record a failed login of the credentials file at path.
+Status RecordLoginFailure(const std::filesystem::path& path, const LoginFailure& failure);
+
+/// \brief The recorded failed login, or nullopt if there's none or it's unreadable.
+std::optional<LoginFailure> ReadLoginFailure(const std::filesystem::path& path);
+
+void RemoveLoginFailure(const std::filesystem::path& path);
 
 /// \brief A login in progress, announced in credentials.json.login by the process
 ///   holding the credentials lock, so waiters know how long to wait.

@@ -345,6 +345,17 @@ fs::path LockPath(const fs::path& path) {
   return lock_path;
 }
 
+fs::path FailurePath(const fs::path& path) {
+  fs::path failure = path;
+  failure += ".failure";
+  return failure;
+}
+
+int64_t MicrosecondsSinceEpoch(std::chrono::system_clock::time_point time) {
+  return std::chrono::duration_cast<std::chrono::microseconds>(time.time_since_epoch())
+      .count();
+}
+
 fs::path AnnouncementPath(const fs::path& path) {
   fs::path announcement = path;
   announcement += ".login";
@@ -507,6 +518,44 @@ Status SaveToken(const fs::path& path, std::string_view token) {
   return ReplacePrivateFile(path, *contents);
 }
 
+Status RecordLoginFailure(const fs::path& path, const LoginFailure& failure) {
+  const std::optional<std::string> contents =
+      LoginFailureJson(MicrosecondsSinceEpoch(failure.at), failure.client_id,
+                       static_cast<int>(failure.code), failure.message);
+  if (!contents) {
+    return Status(ADBC_STATUS_INTERNAL,
+                  "[motherduck] Could not encode the login failure");
+  }
+  return ReplacePrivateFile(FailurePath(path), *contents);
+}
+
+std::optional<LoginFailure> ReadLoginFailure(const fs::path& path) {
+  const std::optional<std::string> text = ReadSmallFile(FailurePath(path), kMaxFileBytes);
+  if (!text) return std::nullopt;
+  const JsonObject json = JsonObject::Parse(*text);
+  const std::optional<int64_t> at_us = json.GetInt("at_us");
+  const std::optional<int64_t> code = json.GetInt("code");
+  std::optional<std::string> client_id = json.GetString("client_id");
+  std::optional<std::string> message = json.GetString("message");
+  if (!at_us || !client_id || !code || !message || *code <= ADBC_STATUS_OK ||
+      *code > 255) {
+    return std::nullopt;
+  }
+  LoginFailure failure;
+  failure.at = std::chrono::system_clock::time_point(
+      std::chrono::duration_cast<std::chrono::system_clock::duration>(
+          std::chrono::microseconds(*at_us)));
+  failure.client_id = std::move(*client_id);
+  failure.code = static_cast<AdbcStatusCode>(*code);
+  failure.message = std::move(*message);
+  return failure;
+}
+
+void RemoveLoginFailure(const fs::path& path) {
+  std::error_code ec;
+  fs::remove(FailurePath(path), ec);
+}
+
 Status AnnounceLogin(const fs::path& path, std::chrono::system_clock::time_point until) {
   const int64_t until_ms =
       std::chrono::duration_cast<std::chrono::milliseconds>(until.time_since_epoch())
@@ -560,9 +609,11 @@ void RemoveSavedToken(const fs::path& path, std::string_view token) {
   }
 }
 
-uint64_t TokenCache::LoginsFinished() { return Shared().finished.load(); }
+TokenCache::Attempt TokenCache::BeginAttempt() {
+  return Attempt{Shared().finished.load(), std::chrono::system_clock::now()};
+}
 
-Status TokenCache::Get(bool need_host, Credentials* credentials, uint64_t since) {
+Status TokenCache::Get(bool need_host, Credentials* credentials, const Attempt& attempt) {
   // No deadline: a login in progress ends by its own timeout, and this
   // connection needs its token.
   std::lock_guard<std::mutex> lock(Shared().mutex);
@@ -579,7 +630,7 @@ Status TokenCache::Get(bool need_host, Credentials* credentials, uint64_t since)
     if (saved) {
       token_ = std::move(*saved);
     } else {
-      UNWRAP_STATUS(Login(path, /*rejected=*/"", deadline, since, &fresh));
+      UNWRAP_STATUS(Login(path, /*rejected=*/"", deadline, attempt, &fresh));
     }
   }
 
@@ -589,7 +640,7 @@ Status TokenCache::Get(bool need_host, Credentials* credentials, uint64_t since)
       // The saved token expired or was revoked.
       const std::string rejected = token_;
       ForgetLocked(path, deadline);
-      UNWRAP_STATUS(Login(path, rejected, deadline, since, &fresh));
+      UNWRAP_STATUS(Login(path, rejected, deadline, attempt, &fresh));
       status =
           host_.empty() ? LookupPgEndpoint(env_, options_, token_, &host_) : Status::Ok();
     }
@@ -670,7 +721,7 @@ Status TokenCache::LockCredentials(const fs::path& path, const Deadline& deadlin
 }
 
 Status TokenCache::Login(const fs::path& path, const std::string& rejected,
-                         const Deadline& deadline, uint64_t since, bool* fresh) {
+                         const Deadline& deadline, const Attempt& attempt, bool* fresh) {
   // Wait for a login another process is running through the same file, and use
   // its token. Without the lock, such as in a read-only home directory, log in
   // anyway.
@@ -689,8 +740,15 @@ Status TokenCache::Login(const fs::path& path, const std::string& rejected,
   const std::string account =
       PathString(path) + '\n' + options_.client_id + '\n' + options_.api_origin;
   FailedLogin& failure = shared.failures[account];
-  // A login that failed during this connection attempt fails it too.
-  if (failure.number > since) return Status(failure.code, failure.message);
+  // A login that failed during this connection attempt fails it too: of this
+  // process, or of another one this attempt waited for (docs/tla models why the
+  // in-process record alone isn't enough).
+  if (failure.number > attempt.logins) return Status(failure.code, failure.message);
+  if (std::optional<LoginFailure> other = ReadLoginFailure(path);
+      other && other->client_id == options_.client_id &&
+      MicrosecondsSinceEpoch(other->at) > MicrosecondsSinceEpoch(attempt.started)) {
+    return Status(other->code, other->message);
+  }
   // A denial would likely recur; a timeout or network error may not, so only
   // a denial pauses.
   if (failure.paused_until && env_.now() < *failure.paused_until) {
@@ -709,6 +767,12 @@ Status TokenCache::Login(const fs::path& path, const std::string& rejected,
   Status status = DeviceLogin(env_, options_, &result);
   const uint64_t number = ++shared.finished;
   if (!status.ok()) {
+    // For other processes' waiting attempts, before they can take the lock.
+    if (lock != nullptr) {
+      RecordLoginFailure(
+          path, LoginFailure{std::chrono::system_clock::now(), options_.client_id,
+                             status.ToAdbc(nullptr), status.message()});
+    }
     if (announced) RemoveLoginAnnouncement(path);
     failure.number = number;
     failure.code = status.ToAdbc(nullptr);
@@ -727,6 +791,7 @@ Status TokenCache::Login(const fs::path& path, const std::string& rejected,
   if (!saved.ok()) {
     env_.print(saved.message() + ". You'll be asked to log in again next time.");
   }
+  if (lock != nullptr) RemoveLoginFailure(path);
   // Only after saving, so waiters never see the lock held with neither an
   // announcement nor a saved token.
   if (announced) RemoveLoginAnnouncement(path);

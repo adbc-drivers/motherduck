@@ -159,14 +159,14 @@ class AuthStressTest : public ::testing::Test {
 
   /// Like MotherduckDatabase::Connect.
   Status Connect(TokenCache& cache, bool need_host, std::string* token) {
-    const uint64_t logins = TokenCache::LoginsFinished();
+    const TokenCache::Attempt attempt = TokenCache::BeginAttempt();
     Credentials credentials;
-    UNWRAP_STATUS(cache.Get(need_host, &credentials, logins));
+    UNWRAP_STATUS(cache.Get(need_host, &credentials, attempt));
     if (!server_->Accepts(credentials.token)) {
       if (credentials.fresh || !cache.Reject(credentials.token)) {
         return Status(ADBC_STATUS_IO, "endpoint rejected the token");
       }
-      UNWRAP_STATUS(cache.Get(need_host, &credentials, logins));
+      UNWRAP_STATUS(cache.Get(need_host, &credentials, attempt));
       if (!server_->Accepts(credentials.token)) {
         return Status(ADBC_STATUS_IO, "endpoint rejected the new token");
       }

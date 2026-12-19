@@ -299,7 +299,10 @@ Like the MotherDuck DuckDB extension's login, it doesn't use an HTTP proxy.
   `credentials.json.login`. The others wait for that login as long as it takes,
   and give up once it has been overdue for 10 seconds, naming the stuck
   process. They wait at most `login_timeout` (or 30 seconds with `0`) for a
-  process that holds the lock without logging in.
+  process that holds the lock without logging in. If that login fails, the
+  process records the failure in `credentials.json.failure`, and connections
+  in other processes that were waiting for it fail with the same error instead
+  of opening the browser again. A successful login removes the record.
 - Connections opened at the same time in one process, such as one per thread,
   share one login: they wait for it as long as it takes, then use its token. If
   it fails (it times out or is denied), they all fail with its error instead of
