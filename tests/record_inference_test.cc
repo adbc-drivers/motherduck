@@ -79,13 +79,13 @@ Bytes Record(const std::vector<Field>& fields) {
 
 // A one-dimensional array whose elements have element_oid.
 Bytes Array(const std::vector<std::optional<Bytes>>& elements,
-            uint32_t element_oid = kAnonymousRecordOid) {
+            uint32_t element_oid = kAnonymousRecordOid, int32_t lower_bound = 1) {
   Bytes out;
   AppendInt32(&out, 1);  // dimensions
   AppendInt32(&out, 0);  // flags
   AppendInt32(&out, element_oid);
   AppendInt32(&out, static_cast<uint32_t>(elements.size()));
-  AppendInt32(&out, 1);  // lower bound
+  AppendInt32(&out, static_cast<uint32_t>(lower_bound));
   for (const auto& element : elements) AppendValue(&out, element);
   return out;
 }
@@ -290,6 +290,20 @@ TEST_F(RecordInferenceTest, ArrayWithoutRecordsStaysOpaque) {
   EXPECT_FALSE(complete);
   EXPECT_EQ(type.type_id(), PostgresTypeId::kUnnamedArrowOpaque);
   EXPECT_EQ(type.oid(), kAnonymousRecordArrayOid);
+}
+
+TEST_F(RecordInferenceTest, ArrayWithUnsupportedLowerBoundStaysOpaque) {
+  // The array reader rejects lower bounds other than 0 and 1.
+  PostgresType type = Infer(
+      kAnonymousRecordArrayOid,
+      {Array({Record({{kInt4Oid, Int4(1)}})}, kAnonymousRecordOid, /*lower_bound=*/5)});
+  EXPECT_EQ(type.type_id(), PostgresTypeId::kUnnamedArrowOpaque);
+  EXPECT_EQ(type.oid(), kAnonymousRecordArrayOid);
+
+  type = Infer(kAnonymousRecordArrayOid,
+               {Array({Record({{kInt4Oid, Int4(1)}})}, kAnonymousRecordOid,
+                      /*lower_bound=*/0)});
+  EXPECT_EQ(Format(type), "list<item: struct<f1: int32>>");
 }
 
 TEST_F(RecordInferenceTest, ArrayOfOtherElementsStaysOpaque) {
