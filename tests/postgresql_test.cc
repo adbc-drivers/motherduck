@@ -5317,6 +5317,55 @@ TEST_F(PostgresStatementTest, MultipleStatementsJoinOpenTransaction) {
   ASSERT_EQ(ArrowArrayViewGetIntUnsafe(reader.array_view->children[0], 0), 0);
 }
 
+// Running the next statement inside a transaction the caller opened with BEGIN
+// as SQL finishes an open stream without cancelling it: a cancel would abort
+// the caller's transaction and lose its earlier writes.
+TEST_F(PostgresStatementTest, NextStatementKeepsOpenTransaction) {
+  for (const char* query :
+       {"INSERT INTO test_stream_keep VALUES (1); SELECT * FROM range(10000000)",
+        "SELECT * FROM range(10000000)"}) {
+    SCOPED_TRACE(query);
+    ASSERT_THAT(AdbcStatementNew(&connection, &statement, &error), IsOkStatus(&error));
+    for (const char* setup : {"DROP TABLE IF EXISTS test_stream_keep",
+                              "CREATE TABLE test_stream_keep (ints INT)", "BEGIN",
+                              "INSERT INTO test_stream_keep VALUES (2)"}) {
+      ASSERT_THAT(AdbcStatementSetSqlQuery(&statement, setup, &error),
+                  IsOkStatus(&error));
+      ASSERT_THAT(AdbcStatementExecuteQuery(&statement, nullptr, nullptr, &error),
+                  IsOkStatus(&error));
+    }
+
+    ASSERT_THAT(AdbcStatementSetSqlQuery(&statement, query, &error), IsOkStatus(&error));
+    adbc_validation::StreamReader reader;
+    ASSERT_THAT(
+        AdbcStatementExecuteQuery(&statement, &reader.stream.value, nullptr, &error),
+        IsOkStatus(&error));
+    ASSERT_NO_FATAL_FAILURE(reader.GetSchema());
+    ASSERT_NO_FATAL_FAILURE(reader.Next());
+
+    // Another statement takes the connection back while the stream is open.
+    struct AdbcStatement other = {};
+    ASSERT_THAT(AdbcStatementNew(&connection, &other, &error), IsOkStatus(&error));
+    ASSERT_THAT(AdbcStatementSetSqlQuery(&other, "COMMIT", &error), IsOkStatus(&error));
+    ASSERT_THAT(AdbcStatementExecuteQuery(&other, nullptr, nullptr, &error),
+                IsOkStatus(&error));
+    ASSERT_THAT(AdbcStatementRelease(&other, &error), IsOkStatus(&error));
+
+    ASSERT_THAT(AdbcStatementSetSqlQuery(&statement,
+                                         "SELECT COUNT(*) FROM test_stream_keep", &error),
+                IsOkStatus(&error));
+    adbc_validation::StreamReader count;
+    ASSERT_THAT(
+        AdbcStatementExecuteQuery(&statement, &count.stream.value, nullptr, &error),
+        IsOkStatus(&error));
+    ASSERT_NO_FATAL_FAILURE(count.GetSchema());
+    ASSERT_NO_FATAL_FAILURE(count.Next());
+    ASSERT_EQ(ArrowArrayViewGetIntUnsafe(count.array_view->children[0], 0),
+              std::string_view(query).rfind("INSERT", 0) == 0 ? 2 : 1);
+    ASSERT_THAT(AdbcStatementRelease(&statement, &error), IsOkStatus(&error));
+  }
+}
+
 TEST_F(PostgresStatementTest, MultipleStatementsSingleQueryError) {
   ASSERT_THAT(AdbcStatementNew(&connection, &statement, &error), IsOkStatus(&error));
 
