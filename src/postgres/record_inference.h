@@ -30,11 +30,14 @@ namespace adbcpq {
 // field's OID, so the fields can be learned from the values themselves.
 //
 // Feed the column's values to Observe in order, until Complete() or the rows run
-// out, then call Resolve. Fields are named f1, f2, ..., as PostgreSQL names
-// them. A field whose type is still unknown at the end (a record that was always
-// NULL, or an array that never held a record) stays opaque binary. So does the
-// whole column when it never held a value, or when its values disagree on the
-// number or types of fields.
+// out, then call Resolve. The result reader feeds it at most the first 1024
+// rows, reading streamed packets ahead to get them.
+//
+// Fields are named f1, f2, ..., as PostgreSQL names them. A field whose type is
+// still unknown at the end (a record that was always NULL, or an array that
+// never held a record) stays opaque binary. So does the whole column when it
+// never held a value, or when its values disagree on the number or types of
+// fields.
 //
 // Only result rows can show the fields. A statement's description (as used by
 // ExecuteSchema) has no rows, so it reports these columns as opaque.

@@ -327,15 +327,39 @@ int64_t RowBytes(PqResultRow row, int columns) {
 }  // namespace
 
 PostgresType PqResultArrayReader::InferAnonymousRecordType(int column) {
-  // helper_ holds the first result: the whole result, the first streamed
-  // packet, or the first bound execution that returned rows. Later rows that
-  // disagree with what these show fail in the record reader.
+  // Look at the first kInferenceRows rows. helper_ holds the first of them: the
+  // whole result, the first streamed packet, or the first bound execution that
+  // returned rows. A streamed packet can be a single row (libpq 15 and 16), so
+  // read ahead while a type is still unknown. Later rows that disagree with
+  // what these show fail in the record reader.
+  constexpr int kInferenceRows = 1024;
   AnonymousRecordInference inference(helper_.FieldType(column));
-  const int rows = helper_.HasResult() ? helper_.NumRows() : 0;
-  for (int row = 0; row < rows && !inference.Complete(); row++) {
-    PqRecord value = helper_.Row(row)[column];
-    inference.Observe(reinterpret_cast<const uint8_t*>(value.data),
-                      value.is_null ? -1 : value.len);
+  int seen = 0;
+  const auto observe = [&](const PGresult* result) {
+    const int rows = PQntuples(result);
+    for (int row = 0; row < rows && seen < kInferenceRows && !inference.Complete();
+         row++, seen++) {
+      if (PQgetisnull(result, row, column)) {
+        inference.Observe(nullptr, -1);
+      } else {
+        inference.Observe(
+            reinterpret_cast<const uint8_t*>(PQgetvalue(result, row, column)),
+            PQgetlength(result, row, column));
+      }
+    }
+    return seen < kInferenceRows && !inference.Complete();
+  };
+  if (helper_.HasResult()) {
+    const int rows = helper_.NumRows();
+    for (int row = 0; row < rows && seen < kInferenceRows && !inference.Complete();
+         row++, seen++) {
+      PqRecord value = helper_.Row(row)[column];
+      inference.Observe(reinterpret_cast<const uint8_t*>(value.data),
+                        value.is_null ? -1 : value.len);
+    }
+  }
+  if (seen < kInferenceRows && !inference.Complete() && streaming_rows_) {
+    helper_.ReadAhead(observe);
   }
   return inference.Resolve(*type_resolver_);
 }
