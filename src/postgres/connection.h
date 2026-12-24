@@ -106,6 +106,9 @@ class PostgresConnection {
   // A reader sent a cancel inside the caller's transaction, which aborts it.
   // MotherDuck still reports the transaction as open, so Commit checks this.
   void NoteCancelledTransaction() { cancelled_txn_ = true; }
+  // Fails with INVALID_STATE if a cancel aborted the transaction that the
+  // server still reports as open. Call before sending anything into it.
+  AdbcStatusCode CheckTransactionNotCancelled(struct AdbcError* error);
   bool disconnected() const { return disconnected_.load(); }
   const std::shared_ptr<PostgresTypeResolver>& type_resolver() const {
     return type_resolver_;

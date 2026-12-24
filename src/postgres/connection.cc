@@ -562,6 +562,21 @@ AdbcStatusCode PostgresConnection::RollbackAbandonedTransaction(struct AdbcError
   return ADBC_STATUS_OK;
 }
 
+AdbcStatusCode PostgresConnection::CheckTransactionNotCancelled(
+    struct AdbcError* error) {
+  if (!cancelled_txn_ || conn_ == nullptr ||
+      PQtransactionStatus(conn_) != PQTRANS_INTRANS) {
+    return ADBC_STATUS_OK;
+  }
+  // MotherDuck still reports the cancelled transaction as open, and fails
+  // some later statement in it instead. Refuse them all, as Commit does.
+  InternalAdbcSetError(error, "%s",
+                       "[libpq] cannot run a statement: the transaction was "
+                       "aborted by a cancel (a result stream released before it "
+                       "was fully read cancels its query); roll it back");
+  return ADBC_STATUS_INVALID_STATE;
+}
+
 AdbcStatusCode PostgresConnection::EnsureTransaction(struct AdbcError* error) {
   RAISE_ADBC(FinishActiveReader(error));
   if (autocommit_) {
@@ -569,16 +584,7 @@ AdbcStatusCode PostgresConnection::EnsureTransaction(struct AdbcError* error) {
   }
   auto txstatus = PQtransactionStatus(conn_);
   if (txstatus == PQTRANS_INTRANS) {
-    if (cancelled_txn_) {
-      // MotherDuck still reports the cancelled transaction as open, and fails
-      // some later statement in it instead. Refuse them all, as Commit does.
-      InternalAdbcSetError(error, "%s",
-                           "[libpq] cannot run a statement: the transaction was "
-                           "aborted by a cancel (a result stream released before it "
-                           "was fully read cancels its query); roll it back");
-      return ADBC_STATUS_INVALID_STATE;
-    }
-    return ADBC_STATUS_OK;
+    return CheckTransactionNotCancelled(error);
   } else if (txstatus == PQTRANS_INERROR) {
     InternalAdbcSetError(error,
                          "[libpq] cannot start transaction: "
@@ -718,6 +724,7 @@ AdbcStatusCode PostgresConnection::GetOption(const char* option, char* value,
   if (std::strcmp(option, ADBC_CONNECTION_OPTION_CURRENT_CATALOG) == 0) {
     output = PQdb(conn_);
   } else if (std::strcmp(option, ADBC_CONNECTION_OPTION_CURRENT_DB_SCHEMA) == 0) {
+    RAISE_ADBC(CheckTransactionNotCancelled(error));
     PqResultHelper result_helper{conn_, "SELECT CURRENT_SCHEMA()"};
     RAISE_STATUS(error, result_helper.Execute());
     auto it = result_helper.begin();
@@ -1359,6 +1366,7 @@ AdbcStatusCode PostgresConnection::SetOption(const char* key, const char* value,
     std::string query = fmt::format("SET search_path TO {}", value_esc);
 
     RAISE_ADBC(FinishActiveReader(error));
+    RAISE_ADBC(CheckTransactionNotCancelled(error));
     PqResultHelper result_helper{conn_, query};
     RAISE_STATUS(error, result_helper.Execute());
     return ADBC_STATUS_OK;
@@ -1387,6 +1395,7 @@ AdbcStatusCode PostgresConnection::SetOption(const char* key, const char* value,
     std::string query = fmt::format(
         "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL {}", pg_level);
     RAISE_ADBC(FinishActiveReader(error));
+    RAISE_ADBC(CheckTransactionNotCancelled(error));
     PqResultHelper result_helper{conn_, query};
     RAISE_STATUS(error, result_helper.Execute());
     return ADBC_STATUS_OK;

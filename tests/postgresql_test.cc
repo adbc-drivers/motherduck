@@ -5078,6 +5078,14 @@ TEST_F(PostgresStatementTest, EarlyCloseCancelsInCallerTransaction) {
   if (error.release != nullptr) error.release(&error);
   error = ADBC_ERROR_INIT;
 
+  // Nor a call that only prepares one.
+  nanoarrow::UniqueSchema schema;
+  ASSERT_THAT(AdbcStatementExecuteSchema(&statement, schema.get(), &error),
+              IsStatus(ADBC_STATUS_INVALID_STATE, &error));
+  ASSERT_THAT(error.message, ::testing::HasSubstr("cancel"));
+  if (error.release != nullptr) error.release(&error);
+  error = ADBC_ERROR_INIT;
+
   // Nor can it be committed.
   ASSERT_THAT(AdbcConnectionCommit(&connection, &error),
               IsStatus(ADBC_STATUS_INVALID_STATE, &error));
@@ -5103,6 +5111,78 @@ TEST_F(PostgresStatementTest, EarlyCloseCancelsInCallerTransaction) {
   ASSERT_NO_FATAL_FAILURE(count.GetSchema());
   ASSERT_NO_FATAL_FAILURE(count.Next());
   // Only the second transaction's row.
+  ASSERT_EQ(ArrowArrayViewGetIntUnsafe(count.array_view->children[0], 0), 1);
+}
+
+// A cancel marks the transaction it was sent in, when it is sent. Releasing
+// the cancelled stream later, after that transaction was rolled back, must not
+// mark the next transaction as aborted.
+TEST_F(PostgresStatementTest, CancelledStreamReleasedInLaterTransaction) {
+  const char* uri = std::getenv("ADBC_POSTGRESQL_TEST_URI");
+  const bool motherduck = uri != nullptr && std::strstr(uri, "motherduck.com") != nullptr;
+  ASSERT_THAT(AdbcStatementNew(&connection, &statement, &error), IsOkStatus(&error));
+  for (const char* query : {"DROP TABLE IF EXISTS test_stream_cancel_then_release",
+                            "CREATE TABLE test_stream_cancel_then_release (ints INT)"}) {
+    ASSERT_THAT(AdbcStatementSetSqlQuery(&statement, query, &error), IsOkStatus(&error));
+    ASSERT_THAT(AdbcStatementExecuteQuery(&statement, nullptr, nullptr, &error),
+                IsOkStatus(&error));
+  }
+  ASSERT_THAT(AdbcConnectionSetOption(&connection, ADBC_CONNECTION_OPTION_AUTOCOMMIT,
+                                      ADBC_OPTION_VALUE_DISABLED, &error),
+              IsOkStatus(&error));
+
+  adbc_validation::Handle<struct AdbcStatement> streaming;
+  ASSERT_THAT(AdbcStatementNew(&connection, &streaming.value, &error),
+              IsOkStatus(&error));
+  ASSERT_THAT(
+      AdbcStatementSetSqlQuery(&streaming.value,
+                               motherduck ? "SELECT i FROM range(100000000) t(i)"
+                                          : "SELECT generate_series(1, 100000000)",
+                               &error),
+      IsOkStatus(&error));
+  std::optional<adbc_validation::StreamReader> reader;
+  reader.emplace();
+  ASSERT_THAT(
+      AdbcStatementExecuteQuery(&streaming.value, &reader->stream.value, nullptr, &error),
+      IsOkStatus(&error));
+  ASSERT_NO_FATAL_FAILURE(reader->GetSchema());
+
+  // Cancel from another thread while this one is reading.
+  std::thread canceller([&] {
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    struct AdbcError cancel_error = ADBC_ERROR_INIT;
+    AdbcStatementCancel(&streaming.value, &cancel_error);
+    if (cancel_error.release != nullptr) cancel_error.release(&cancel_error);
+  });
+  int read = 0;
+  while (read == 0) {
+    read = reader->MaybeNext();
+    if (read == 0 && reader->array->release == nullptr) break;
+  }
+  canceller.join();
+  ASSERT_NE(read, 0) << "the read finished before the cancel";
+
+  // End the cancelled transaction, and start another while the stream of the
+  // cancelled query is still held.
+  ASSERT_THAT(AdbcConnectionRollback(&connection, &error), IsOkStatus(&error));
+  ASSERT_THAT(
+      AdbcStatementSetSqlQuery(
+          &statement, "INSERT INTO test_stream_cancel_then_release VALUES (1)", &error),
+      IsOkStatus(&error));
+  ASSERT_THAT(AdbcStatementExecuteQuery(&statement, nullptr, nullptr, &error),
+              IsOkStatus(&error));
+  reader.reset();
+
+  ASSERT_THAT(AdbcConnectionCommit(&connection, &error), IsOkStatus(&error));
+  ASSERT_THAT(
+      AdbcStatementSetSqlQuery(
+          &statement, "SELECT COUNT(*) FROM test_stream_cancel_then_release", &error),
+      IsOkStatus(&error));
+  adbc_validation::StreamReader count;
+  ASSERT_THAT(AdbcStatementExecuteQuery(&statement, &count.stream.value, nullptr, &error),
+              IsOkStatus(&error));
+  ASSERT_NO_FATAL_FAILURE(count.GetSchema());
+  ASSERT_NO_FATAL_FAILURE(count.Next());
   ASSERT_EQ(ArrowArrayViewGetIntUnsafe(count.array_view->children[0], 0), 1);
 }
 

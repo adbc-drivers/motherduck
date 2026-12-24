@@ -55,16 +55,13 @@ Status PqResultArrayReader::Close(bool stream_released) {
   // transaction to preserve, and lets an owned script finish and commit.
   const bool cancel_if_blocked =
       stream_released || user_cancel || (autocommit_ && !own_txn_);
-  const bool caller_txn = !own_txn_ && !autocommit_;
   const bool failed = helper_.Finish(cancel_if_blocked) || script_failed_;
   // A cancel aborts the transaction it reaches. On MotherDuck it does so even
   // when the query had already finished, and the server keeps reporting the
   // transaction as open, so a sent cancel always counts. Reading the stream to
   // the end sends none, and the script commits.
   const bool cancelled = user_cancel || helper_.cancel_sent();
-  if (helper_.cancel_sent() && caller_txn && connection_ != nullptr) {
-    connection_->NoteCancelledTransaction();
-  }
+  NoteSentCancel();
   Status ended = EndOwnedTransaction(!(failed || cancelled));
   // Both COMMIT and ROLLBACK failed. The connection rolls this back before
   // the next command, since this reader is about to be destroyed.
@@ -73,6 +70,13 @@ Status PqResultArrayReader::Close(bool stream_released) {
     own_txn_ = false;
   }
   return ended;
+}
+
+void PqResultArrayReader::NoteSentCancel() {
+  if (cancel_noted_ || !helper_.cancel_sent()) return;
+  cancel_noted_ = true;
+  const bool caller_txn = !own_txn_ && !autocommit_;
+  if (caller_txn && connection_ != nullptr) connection_->NoteCancelledTransaction();
 }
 
 PqResultArrayReader::~PqResultArrayReader() {
@@ -571,6 +575,8 @@ int PqResultArrayReader::GetNextStream(struct ArrowArray* out) {
   while (true) {
     if (!helper_.HasResult() || next_row_ >= helper_.NumRows()) {
       Status status = helper_.NextPacket();
+      // A cancel requested during this read was sent from inside it.
+      NoteSentCancel();
       next_row_ = 0;
       if (!status.ok()) {
         EndOwnedTransaction(false);
