@@ -748,6 +748,7 @@ AdbcStatusCode PostgresStatement::ExecuteSchema(struct ArrowSchema* schema,
     InternalAdbcSetError(error, "%s", "[libpq] Must SetSqlQuery before ExecuteQuery");
     return ADBC_STATUS_INVALID_STATE;
   }
+  RAISE_ADBC(connection_->CheckTransactionNotCancelled(error));
 
   PqResultHelper helper(connection_->conn(), query_);
 
@@ -946,6 +947,7 @@ AdbcStatusCode PostgresStatement::GetParameterSchema(struct ArrowSchema* schema,
     InternalAdbcSetError(error, "[libpq] Must SetSqlQuery before GetParameterSchema");
     return ADBC_STATUS_INVALID_STATE;
   }
+  RAISE_ADBC(connection_->CheckTransactionNotCancelled(error));
 
   nanoarrow::UniqueSchema bind_schema;
   if (bind_.release) {

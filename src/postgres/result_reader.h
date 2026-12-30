@@ -82,7 +82,9 @@ class PqResultArrayReader : public std::enable_shared_from_this<PqResultArrayRea
   // committed fails the next read of this stream, not the next command.
   void ReleaseConnection();
   // Finish an open read on this thread. Safe to call more than once.
-  Status Close();
+  // stream_released: the caller released the stream, which ADBC treats as
+  // AdbcStatementCancel. Otherwise another command is taking the connection.
+  Status Close(bool stream_released = false);
   // Thread-safe. Sets the cancel flag. The reading thread sends the cancel.
   AdbcStatusCode RequestCancel(struct AdbcError* error);
   void SetConnection(std::shared_ptr<PostgresConnection> connection) {
@@ -100,6 +102,11 @@ class PqResultArrayReader : public std::enable_shared_from_this<PqResultArrayRea
   Status Initialize(int64_t* affected_rows);
 
  protected:
+  // Tell the connection, once and as soon as it happens, that this reader
+  // sent a cancel inside the caller's transaction. Doing it when the stream
+  // is released would mark whatever transaction is open by then.
+  void NoteSentCancel();
+
   std::shared_ptr<PostgresConnection> connection_;
   PGconn* conn_;
   PqResultHelper helper_;
@@ -120,6 +127,8 @@ class PqResultArrayReader : public std::enable_shared_from_this<PqResultArrayRea
   bool own_txn_ = false;
   // A client-side read error. Close rolls the owned script back.
   bool script_failed_ = false;
+  // The connection has been told about the cancel this reader sent.
+  bool cancel_noted_ = false;
   AdbcStatusCode status_ = ADBC_STATUS_OK;
   struct AdbcError error_;
   struct ArrowError na_error_;
@@ -139,6 +148,7 @@ class PqResultArrayReader : public std::enable_shared_from_this<PqResultArrayRea
         cancel_requested_(other->cancel_requested_.load()),
         own_txn_(other->own_txn_),
         script_failed_(other->script_failed_),
+        cancel_noted_(other->cancel_noted_),
         status_(other->status_) {
     other->cancel_requested_.store(false);
     other->own_txn_ = false;

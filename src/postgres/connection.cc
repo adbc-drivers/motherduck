@@ -488,21 +488,52 @@ AdbcStatusCode PostgresConnection::Commit(struct AdbcError* error) {
   }
 
   RAISE_ADBC(FinishActiveReader(error));
+  return CommitOpenTransaction(/*for_autocommit=*/false, error);
+}
+
+AdbcStatusCode PostgresConnection::CommitOpenTransaction(bool for_autocommit,
+                                                         struct AdbcError* error) {
+  const char* what = for_autocommit ? "Failed to update autocommit" : "Failed to commit";
   PGTransactionStatusType txn_status = PQtransactionStatus(conn_);
   if (txn_status == PQTRANS_IDLE) {
     // https://github.com/apache/arrow-adbc/issues/2673: don't rollback if the
     // transaction is idle, since it won't have any effect and PostgreSQL will
     // issue a warning on the server side
+    cancelled_txn_ = false;
     return ADBC_STATUS_OK;
+  }
+  if (txn_status == PQTRANS_INERROR || cancelled_txn_) {
+    // PostgreSQL answers COMMIT here with ROLLBACK and reports success, and
+    // MotherDuck still reports a cancelled transaction as open. Leave the
+    // transaction for the caller to roll back instead of hiding the loss.
+    InternalAdbcSetError(
+        error, "[libpq] %s: the transaction was aborted by %s; roll it back", what,
+        cancelled_txn_ ? "a cancel (a result stream released before it was "
+                         "fully read cancels its query)"
+                       : "an earlier error or cancel");
+    return ADBC_STATUS_INVALID_STATE;
   }
 
   PGresult* result = PQexec(conn_, "COMMIT");
   if (PQresultStatus(result) != PGRES_COMMAND_OK) {
+    // MakeStatus takes only literal text besides redacted values.
     AdbcStatusCode code =
-        MakeStatus(result, "[libpq] Failed to commit: {}", PqErrorText(result, conn_))
+        (for_autocommit ? MakeStatus(result, "[libpq] Failed to update autocommit: {}",
+                                     PqErrorText(result, conn_))
+                        : MakeStatus(result, "[libpq] Failed to commit: {}",
+                                     PqErrorText(result, conn_)))
             .ToAdbc(error);
     PQclear(result);
     return code;
+  }
+  // PostgreSQL reports the COMMIT of an aborted transaction as ROLLBACK. The
+  // status check above catches that case first; this keeps a missed one from
+  // passing as a commit.
+  if (std::strcmp(PQcmdStatus(result), "ROLLBACK") == 0) {
+    PQclear(result);
+    InternalAdbcSetError(error, "[libpq] %s: the server rolled the transaction back",
+                         what);
+    return ADBC_STATUS_INVALID_STATE;
   }
   PQclear(result);
   return ADBC_STATUS_OK;
@@ -531,6 +562,21 @@ AdbcStatusCode PostgresConnection::RollbackAbandonedTransaction(struct AdbcError
   return ADBC_STATUS_OK;
 }
 
+AdbcStatusCode PostgresConnection::CheckTransactionNotCancelled(
+    struct AdbcError* error) {
+  if (!cancelled_txn_ || conn_ == nullptr ||
+      PQtransactionStatus(conn_) != PQTRANS_INTRANS) {
+    return ADBC_STATUS_OK;
+  }
+  // MotherDuck still reports the cancelled transaction as open, and fails
+  // some later statement in it instead. Refuse them all, as Commit does.
+  InternalAdbcSetError(error, "%s",
+                       "[libpq] cannot run a statement: the transaction was "
+                       "aborted by a cancel (a result stream released before it "
+                       "was fully read cancels its query); roll it back");
+  return ADBC_STATUS_INVALID_STATE;
+}
+
 AdbcStatusCode PostgresConnection::EnsureTransaction(struct AdbcError* error) {
   RAISE_ADBC(FinishActiveReader(error));
   if (autocommit_) {
@@ -538,7 +584,7 @@ AdbcStatusCode PostgresConnection::EnsureTransaction(struct AdbcError* error) {
   }
   auto txstatus = PQtransactionStatus(conn_);
   if (txstatus == PQTRANS_INTRANS) {
-    return ADBC_STATUS_OK;
+    return CheckTransactionNotCancelled(error);
   } else if (txstatus == PQTRANS_INERROR) {
     InternalAdbcSetError(error,
                          "[libpq] cannot start transaction: "
@@ -546,6 +592,7 @@ AdbcStatusCode PostgresConnection::EnsureTransaction(struct AdbcError* error) {
     return ADBC_STATUS_INVALID_STATE;
   }
 
+  cancelled_txn_ = false;
   PGresult* result = PQexec(conn_, "BEGIN TRANSACTION");
   if (PQresultStatus(result) != PGRES_COMMAND_OK) {
     InternalAdbcSetError(error, "%s%s", "[libpq] Failed to begin transaction: ",
@@ -677,6 +724,7 @@ AdbcStatusCode PostgresConnection::GetOption(const char* option, char* value,
   if (std::strcmp(option, ADBC_CONNECTION_OPTION_CURRENT_CATALOG) == 0) {
     output = PQdb(conn_);
   } else if (std::strcmp(option, ADBC_CONNECTION_OPTION_CURRENT_DB_SCHEMA) == 0) {
+    RAISE_ADBC(CheckTransactionNotCancelled(error));
     PqResultHelper result_helper{conn_, "SELECT CURRENT_SCHEMA()"};
     RAISE_STATUS(error, result_helper.Execute());
     auto it = result_helper.begin();
@@ -1258,6 +1306,7 @@ AdbcStatusCode PostgresConnection::Rollback(struct AdbcError* error) {
     // https://github.com/apache/arrow-adbc/issues/2673: don't rollback if the
     // transaction is idle, since it won't have any effect and PostgreSQL will
     // issue a warning on the server side
+    cancelled_txn_ = false;
     return ADBC_STATUS_OK;
   }
 
@@ -1269,6 +1318,7 @@ AdbcStatusCode PostgresConnection::Rollback(struct AdbcError* error) {
     return ADBC_STATUS_IO;
   }
   PQclear(result);
+  cancelled_txn_ = false;
   return ADBC_STATUS_OK;
 }
 
@@ -1297,15 +1347,9 @@ AdbcStatusCode PostgresConnection::SetOption(const char* key, const char* value,
 
     if (autocommit != autocommit_) {
       RAISE_ADBC(FinishActiveReader(error));
-      if (autocommit && PQtransactionStatus(conn_) != PQTRANS_IDLE) {
-        PGresult* result = PQexec(conn_, "COMMIT");
-        if (PQresultStatus(result) != PGRES_COMMAND_OK) {
-          InternalAdbcSetError(error, "%s%s", "[libpq] Failed to update autocommit: ",
-                               PqErrorText(nullptr, conn_).c_str());
-          PQclear(result);
-          return ADBC_STATUS_IO;
-        }
-        PQclear(result);
+      // Enabling autocommit commits the open transaction, with Commit's checks.
+      if (autocommit) {
+        RAISE_ADBC(CommitOpenTransaction(/*for_autocommit=*/true, error));
       }
       autocommit_ = autocommit;
     }
@@ -1322,6 +1366,7 @@ AdbcStatusCode PostgresConnection::SetOption(const char* key, const char* value,
     std::string query = fmt::format("SET search_path TO {}", value_esc);
 
     RAISE_ADBC(FinishActiveReader(error));
+    RAISE_ADBC(CheckTransactionNotCancelled(error));
     PqResultHelper result_helper{conn_, query};
     RAISE_STATUS(error, result_helper.Execute());
     return ADBC_STATUS_OK;
@@ -1350,6 +1395,7 @@ AdbcStatusCode PostgresConnection::SetOption(const char* key, const char* value,
     std::string query = fmt::format(
         "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL {}", pg_level);
     RAISE_ADBC(FinishActiveReader(error));
+    RAISE_ADBC(CheckTransactionNotCancelled(error));
     PqResultHelper result_helper{conn_, query};
     RAISE_STATUS(error, result_helper.Execute());
     return ADBC_STATUS_OK;
