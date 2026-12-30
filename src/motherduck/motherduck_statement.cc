@@ -24,6 +24,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #include <nanoarrow/nanoarrow.h>
 
@@ -44,6 +45,53 @@ bool IsAmbiguousParameterError(const Status& status) {
   return std::string_view(message)
              .substr(0, message.find('\n'))
              .find("ambiguous result column types") != std::string_view::npos;
+}
+
+using UniquePgResult = std::unique_ptr<PGresult, decltype(&PQclear)>;
+
+// Prepare sql as the unnamed statement and describe it in one round trip,
+// setting *failed to the first of the two that failed, if any. The endpoint
+// used to reject a query whose result types depend on its parameters, like
+// SELECT $1, when preparing it. It now prepares it and rejects only the
+// describe, so describe too, to find out before binding any rows.
+Status PrepareAndDescribe(PGconn* conn, const std::string& sql,
+                          const std::vector<Oid>& param_oids, UniquePgResult* failed) {
+  failed->reset();
+  int sent_count = 0;
+  return RunPipeline(
+      conn,
+      [&](bool* sent) -> Status {
+        *sent = sent_count < 2;
+        if (!*sent) return Status::Ok();
+        const int ok =
+            sent_count++ == 0
+                ? PQsendPrepare(conn, /*stmtName=*/"", sql.c_str(),
+                                static_cast<int>(param_oids.size()), param_oids.data())
+                : PQsendDescribePrepared(conn, /*stmtName=*/"");
+        if (ok != 1) {
+          return MakeStatus(nullptr, "[libpq] Failed to send prepare: {}",
+                            PqErrorText(nullptr, conn));
+        }
+        return Status::Ok();
+      },
+      [&](size_t, PGresult* result) {
+        if (!*failed && PQresultStatus(result) != PGRES_COMMAND_OK) {
+          failed->reset(result);
+        } else {
+          PQclear(result);
+        }
+      });
+}
+
+// Prepare query with its parameters as they are, failing as
+// PqResultHelper::Prepare does if the endpoint can't describe it.
+Status PrepareUncast(PGconn* conn, const std::string& query,
+                     const std::vector<Oid>& param_oids) {
+  UniquePgResult failed(nullptr, &PQclear);
+  UNWRAP_STATUS(PrepareAndDescribe(conn, query, param_oids, &failed));
+  if (!failed) return Status::Ok();
+  return MakeStatus(failed.get(), "Failed to prepare query: {}\nQuery was: {}",
+                    PqErrorText(failed.get(), conn), RedactQuery(query));
 }
 
 // The type to cast a parameter of this type and Arrow schema to, or "" for none.
@@ -117,17 +165,13 @@ Status PrepareCast(PGconn* conn, const std::string& query,
                    const std::vector<std::string>& types,
                    const std::vector<Oid>& param_oids) {
   const std::string cast_query = CastParameters(query, types, BackslashEscapes(conn));
-  PGresult* result = PQprepare(conn, /*stmtName=*/"", cast_query.c_str(),
-                               static_cast<int>(param_oids.size()), param_oids.data());
-  Status status;
-  if (PQresultStatus(result) != PGRES_COMMAND_OK) {
-    status = MakeStatus(result,
-                        "Failed to prepare query with its parameters cast to their "
-                        "bound types: {}\nQuery was: {}",
-                        PqErrorText(result, conn), RedactQuery(query));
-  }
-  PQclear(result);
-  return status;
+  UniquePgResult failed(nullptr, &PQclear);
+  UNWRAP_STATUS(PrepareAndDescribe(conn, cast_query, param_oids, &failed));
+  if (!failed) return Status::Ok();
+  return MakeStatus(failed.get(),
+                    "Failed to prepare query with its parameters cast to their "
+                    "bound types: {}\nQuery was: {}",
+                    PqErrorText(failed.get(), conn), RedactQuery(query));
 }
 
 bool IsTextCast(const std::string& type) {
@@ -183,7 +227,7 @@ Status MotherduckResultReader::PrepareWithParamTypes() {
   // Skip the uncast prepare if resolving all-null parameters showed it fails.
   param_casts_.clear();
   if (!needs_param_casts_) {
-    Status status = PqResultArrayReader::PrepareWithParamTypes();
+    Status status = PrepareUncast(conn_, query_, bind_stream_->param_types);
     if (status.ok() || !IsAmbiguousParameterError(status)) return status;
   }
   return PrepareWithParamCasts(conn_, query_, bind_stream_->param_types,
@@ -294,7 +338,7 @@ Status MotherduckStatement::PrepareQuery(PGconn* conn, const std::string& query,
                                          const std::vector<Oid>& param_oids,
                                          const struct ArrowSchema* bind_schema) {
   param_casts_.clear();
-  Status status = PostgresStatement::PrepareQuery(conn, query, param_oids, bind_schema);
+  Status status = PrepareUncast(conn, query, param_oids);
   if (status.ok() || !IsAmbiguousParameterError(status)) return status;
   if (bind_schema == nullptr) {
     return Status::NotImplemented(
