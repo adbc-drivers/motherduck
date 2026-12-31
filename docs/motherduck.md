@@ -175,8 +175,8 @@ application from the PostgreSQL driver, review the differences below:
   records. They are returned as structs with fields named `f1`, `f2`, and so on,
   and lists of them as lists of structs. The fields are inferred from the first
   1,024 rows, so `ExecuteSchema`, and a record that is NULL in all of those
-  rows, return the raw bytes instead. A later row whose fields have different
-  types fails the read.
+  rows, return the raw bytes instead. A later row with a different number of
+  fields, or different field types, fails the read.
 - **Missing features.** Bulk ingest, COPY result reads, statistics, and others
   don't work; the feature table below shows what is supported.
 
