@@ -34,6 +34,7 @@
 #include "copy/reader.h"
 #include "driver/common/utils.h"
 #include "driver/framework/status.h"
+#include "record_inference.h"
 #include "statement_split.h"
 
 namespace adbcpq {
@@ -266,8 +267,12 @@ Status PqResultArrayReader::Initialize(int64_t* rows_affected) {
 
   for (int i = 0; i < helper_.NumColumns(); i++) {
     PostgresType child_type;
-    UNWRAP_ERRNO(Internal,
-                 type_resolver_->FindWithDefault(helper_.FieldType(i), &child_type));
+    if (AnonymousRecordInference::Applies(helper_.FieldType(i))) {
+      child_type = InferAnonymousRecordType(i);
+    } else {
+      UNWRAP_ERRNO(Internal,
+                   type_resolver_->FindWithDefault(helper_.FieldType(i), &child_type));
+    }
 
     child_type = child_type.WithFieldName(ResultColumnName(helper_.FieldName(i)))
                      .WithTypeModifier(helper_.FieldTypeModifier(i));
@@ -320,6 +325,43 @@ int64_t RowBytes(PqResultRow row, int columns) {
 }
 
 }  // namespace
+
+PostgresType PqResultArrayReader::InferAnonymousRecordType(int column) {
+  // helper_ holds the whole result, the first streamed packet, or the first
+  // bound execution that returned rows. A streamed packet can be a single row
+  // (libpq 15 and 16), so read ahead while a type is still unknown. Later rows
+  // that disagree with what these show fail in the record reader.
+  constexpr int kInferenceRows = 1024;
+  AnonymousRecordInference inference(helper_.FieldType(column));
+  int seen = 0;
+  const auto observe = [&](const PGresult* result) {
+    const int rows = PQntuples(result);
+    for (int row = 0; row < rows && seen < kInferenceRows && !inference.Complete();
+         row++, seen++) {
+      if (PQgetisnull(result, row, column)) {
+        inference.Observe(nullptr, -1);
+      } else {
+        inference.Observe(
+            reinterpret_cast<const uint8_t*>(PQgetvalue(result, row, column)),
+            PQgetlength(result, row, column));
+      }
+    }
+    return seen < kInferenceRows && !inference.Complete();
+  };
+  if (helper_.HasResult()) {
+    const int rows = helper_.NumRows();
+    for (int row = 0; row < rows && seen < kInferenceRows && !inference.Complete();
+         row++, seen++) {
+      PqRecord value = helper_.Row(row)[column];
+      inference.Observe(reinterpret_cast<const uint8_t*>(value.data),
+                        value.is_null ? -1 : value.len);
+    }
+  }
+  if (seen < kInferenceRows && !inference.Complete() && streaming_rows_) {
+    helper_.ReadAhead(observe);
+  }
+  return inference.Resolve(*type_resolver_);
+}
 
 Status PqResultArrayReader::PrepareWithParamTypes() {
   return helper_.Prepare(bind_stream_->param_types);

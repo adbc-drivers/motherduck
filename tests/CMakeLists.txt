@@ -73,7 +73,7 @@ gtest_discover_tests(motherduck_unit_test TEST_PREFIX motherduck.)
 
 # The upstream PostgreSQL driver's tests, retargeted at MotherDuck
 add_executable(motherduck_postgresql_test error_test.cc postgres_type_test.cc
-                                          postgresql_test.cc)
+                                          postgresql_test.cc record_inference_test.cc)
 target_link_libraries(motherduck_postgresql_test
                       PRIVATE adbc_validation GTest::gmock_main)
 target_compile_definitions(motherduck_postgresql_test
@@ -81,7 +81,7 @@ target_compile_definitions(motherduck_postgresql_test
 )
 add_test(NAME postgresql_unit
          COMMAND motherduck_postgresql_test
-                 --gtest_filter=PostgresErrorTest.*:PostgresTypeTest.*:PostgresConnectionUnitTest.*:PostgresStatementUnitTest.*:-${MOTHERDUCK_SKIPPED_UPSTREAM_TESTS}
+                 --gtest_filter=PostgresErrorTest.*:PostgresTypeTest.*:PostgresConnectionUnitTest.*:PostgresStatementUnitTest.*:RecordInferenceTest.*:RecordReadTest.*:-${MOTHERDUCK_SKIPPED_UPSTREAM_TESTS}
 )
 # Keep the server-independent run from creating a MotherDuck test database.
 set_tests_properties(postgresql_unit
@@ -95,6 +95,8 @@ target_link_libraries(motherduck_copy_test
 add_test(NAME copy_unit COMMAND motherduck_copy_test)
 
 if(MOTHERDUCK_TEST_POSTGRESQL)
+  # The suite makes hundreds of round trips to MotherDuck and has taken over
+  # 550 s on CI runners, so leave it well past that.
   add_test(NAME postgresql_integration
            COMMAND motherduck_postgresql_test
                    --gtest_filter=-${MOTHERDUCK_SKIPPED_UPSTREAM_TESTS})
@@ -104,7 +106,7 @@ if(MOTHERDUCK_TEST_POSTGRESQL)
                                   RUN_SERIAL
                                   TRUE
                                   TIMEOUT
-                                  600)
+                                  1200)
 endif()
 
 if(WIN32)
